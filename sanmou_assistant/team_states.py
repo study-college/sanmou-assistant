@@ -7,8 +7,43 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
+MarkerState = Literal[
+    "idle",
+    "training",
+    "transfer",
+    "siege_transfer",
+    "siege_transfer_stay",
+    "transfer_stay",
+    "march",
+    "guard",
+    "stationary",
+    "retreat",
+    "wounded",
+    "queued_battle",
+    "fighting",
+    "busy",
+    "guard_recruiting",
+    "entrust",
+    "unknown",
+]
+
+LegacyObsState = Literal[
+    "home",
+    "wounded",
+    "marching",
+    "returning",
+    "guarding",
+    "active",
+    "fighting",
+    "recruiting",
+    "outside",
+    "unknown",
+]
+
 # state key -> 游戏内状态名
-STATES = {
+STATES: dict[MarkerState, str] = {
     "idle": "空闲",
     "training": "练兵（可出击）",
     "transfer": "调动",
@@ -23,6 +58,7 @@ STATES = {
     "queued_battle": "排队进入战斗",
     "fighting": "战斗",
     "busy": "忙碌",
+    "guard_recruiting": "自然征兵",
     "entrust": "委托",
     "unknown": "待识别",
 }
@@ -86,6 +122,11 @@ RULES = {
         "结束时连接地消失则占领失败）和建筑内自然征兵（2026-11-02 17:43 在营帐征兵实机确认）。"
         "角标无法区分具体是哪一种，需要结合任务记录或所在建筑判断。时钟静止，指针不走。"
     ),
+    "guard_recruiting": (
+        "用户 2026-11-28 确认：亲卫队专属状态，角标为黑色菱形底板上金黄色士兵剪影加右下双箭头。"
+        "亲卫队不能使用辎重/预备兵征兵，只能停留在主城或调动点等建筑物内不消耗粮食缓慢自然征兵。"
+        "兵力达到设定出击下限即可直接派兵，未达下限时在建筑内等待并按较长间隔复查兵力。"
+    ),
     "entrust": (
         "【委托】指令：点击我方同盟已任命城主的城池，可对其使用委托指令。执行委托指令的部队"
         "将行军至目标城池，到达后该部队将委托给城主管理，城主可将其编入军团并出征作战；"
@@ -98,7 +139,7 @@ RULES = {
 
 # 与旧 Observation.state 的临时对应，仅用于显示兼容；生产决策接入前需逐条核对。
 # transfer_stay 是建筑内停留，旧体系没有对应值，先按 outside 显示，不能据此判定可出击。
-LEGACY_STATE = {
+LEGACY_STATE: dict[MarkerState, LegacyObsState] = {
     "idle": "home",
     "training": "home",
     "transfer": "marching",
@@ -113,6 +154,7 @@ LEGACY_STATE = {
     "queued_battle": "fighting",
     "fighting": "fighting",
     "busy": "active",
+    "guard_recruiting": "recruiting",
     # 委托期间队伍在别人手里（先是 2 倍速度行军到目标城池，到达后由城主管理）。
     # 旧词表没有“委托”，按行军显示会让总览只剩角标标签；这里仍用 marching 表达
     # “不在我方手上、不能把它当空闲派兵”，实际展示优先用 marker_label=委托。
@@ -124,12 +166,14 @@ LEGACY_STATE = {
 # 停留（城外任意地上）、空闲（主城）、调动停留（营帐/城池里）都可以拉出去；
 # 忙碌（占领、建筑内自然征兵等）不派；在路上、驻守、撤退、战斗、排队、未识别都不派。
 # 委托（2026-11-18）是队伍交给城主管理：用户明确不考虑离开委托，所以不派、不回城、不补兵。
-DISPATCHABLE = ("idle", "training", "stationary", "transfer_stay", "siege_transfer_stay")
-ENGAGED = ("queued_battle", "fighting", "guard")
-MOVING = ("march", "transfer", "siege_transfer", "retreat")
+# 用户 2026-11-28：亲卫队建筑内自然征兵（guard_recruiting）只要兵力达到出击线即可直接派兵。
+DISPATCHABLE: tuple[MarkerState, ...] = (
+    "idle", "training", "stationary", "transfer_stay", "siege_transfer_stay", "guard_recruiting"
+)
+MOVING: tuple[MarkerState, ...] = ("march", "transfer", "siege_transfer", "retreat")
 
 
-def marker_with_home_evidence(marker, home: bool):
+def marker_with_home_evidence(marker: dict | None, home: bool) -> dict | None:
     """右下角的空闲/练兵表示在主城；用已读到的位置排除矛盾。"""
     if marker and marker.get("state") in ("idle", "training") and not home:
         return {**marker, "state": "unknown", "label": label("unknown"),
@@ -137,23 +181,23 @@ def marker_with_home_evidence(marker, home: bool):
     return marker
 
 
-def can_dispatch(state: str) -> bool:
+def can_dispatch(state: MarkerState | str) -> bool:
     return state in DISPATCHABLE
 
 
-def is_busy(state: str) -> bool:
+def is_busy(state: MarkerState | str) -> bool:
     return state == "busy"
 
 
-def is_in_battle(state: str) -> bool:
+def is_in_battle(state: MarkerState | str) -> bool:
     return state in ("queued_battle", "fighting")
 
 
-def is_moving(state: str) -> bool:
+def is_moving(state: MarkerState | str) -> bool:
     return state in MOVING
 
 
-def is_entrusted(state: str) -> bool:
+def is_entrusted(state: MarkerState | str) -> bool:
     """委托给城主的队伍：我方不派兵、不回城、不补兵，也不用开详情复核。
 
     用户 2026-11-18：不考虑离开委托，识别到委托就当作“不管这队”。
@@ -161,10 +205,10 @@ def is_entrusted(state: str) -> bool:
     return state == "entrust"
 
 
-def label(state: str) -> str:
-    return STATES.get(state, STATES["unknown"])
+def label(state: MarkerState | str) -> str:
+    return STATES.get(state, STATES["unknown"])  # type: ignore[arg-type]
 
 
-def display_label(marker_label: str | None, legacy_state: str, legacy_labels: dict) -> str:
+def display_label(marker_label: str | None, legacy_state: LegacyObsState | str, legacy_labels: dict) -> str:
     """总览状态列：优先显示角标状态，没有角标结果时回落到旧词表。"""
     return marker_label or legacy_labels.get(legacy_state, STATES["unknown"])

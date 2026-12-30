@@ -78,11 +78,12 @@ def test_desktop_forms_preserve_team_and_target_settings(tmp_path):
     app.processEvents()
 
 
-def test_missing_teams_are_locked_and_guard_rows_hidden(tmp_path):
+def test_missing_teams_are_locked_and_guard_rows_visible(tmp_path):
     # 用户 2026-11-08：实际只有两队时，设置里不能再去配置/启用第 3、4、5 队。
+    # 2026-11-26：亲卫与主城同级显示；本次没有亲卫时同样锁住并标未拥有。
     app = QApplication.instance() or QApplication([])
     window = Window(tmp_path)
-    window.apply_team_presence([1, 2])
+    window.apply_team_presence({"main": [1, 2], "guard": []})
     # 第 1、2 队正常可设置。
     for row in (0, 1):
         assert window.team_table.cellWidget(row, 0).isEnabled()
@@ -95,8 +96,11 @@ def test_missing_teams_are_locked_and_guard_rows_hidden(tmp_path):
     assert not window.team_table.cellWidget(2, 7).findChild(QCheckBox).isEnabled()
     assert "未拥有" in window.team_table.item(2, 1).text()
     assert not window.live.cellWidget(2, 0).isEnabled()
-    # 亲卫不参与三个功能，设置页不再显示。
-    assert window.team_table.isRowHidden(5)
+    # 亲卫行与主城同级显示；本次没有亲卫，整行锁住并标未拥有。
+    for row in (5, 6, 7):
+        assert not window.team_table.isRowHidden(row)
+        assert not window.team_table.cellWidget(row, 0).isEnabled()
+        assert "未拥有" in window.team_table.item(row, 1).text()
     window.close()
     app.processEvents()
 

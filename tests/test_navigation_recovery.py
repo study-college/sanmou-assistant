@@ -93,7 +93,7 @@ def test_target_deselection_uses_map_drag_and_verifies_before_zoom():
     game.wait_transition = transition
     with pytest.raises(GameError, match="page changed"):
         game.go_to(Point(x=101, y=101))
-    assert calls == [("swipe", 1580, 575, 1480, 575, 250)]
+    assert calls == [("swipe", 320, 560, 230, 560, 250)]
 
 
 def test_startup_can_recover_activity_and_finish_launch(tmp_path, monkeypatch):

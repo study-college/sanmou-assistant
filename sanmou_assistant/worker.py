@@ -12,15 +12,18 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
-from .game import (DispatchUnconfirmed, Game, GameError, LineRefillUnavailable, NavigationRecovered,
-                   NetworkRecovered, ObservationExpired, PavePointUnavailable, PaveUnknown,
-                   RecognitionUnavailable, TargetNotSelectable, TeamAbsent)
+from .game import (DispatchUnconfirmed, Game, GameError,
+                   LineRefillUnavailable, NavigationRecovered, NetworkRecovered, ObservationExpired,
+                   PavePointUnavailable, PaveUnknown, RecognitionUnavailable, TargetNotSelectable,
+                   TeamAbsent, TileTruce)
 from .evidence import EvidenceStore
 from .journal import Journal
-from .models import (Decision, Observation, Point, Profile, decide, line_decision, line_target,
-                     line_target_candidates, observation_expired, point_label)
+from .models import (Decision, Observation, Point, Profile, decide,
+                     guard_at_refill_building,
+                     line_decision, line_target, line_target_candidates, observation_expired,
+                     pave_route_teams, point_label)
 from .target_ops import format_targets_brief, merge_live_target_fields, summarize_targets
-from .team_states import LEGACY_STATE, can_dispatch
+from .team_states import LEGACY_STATE, can_dispatch, is_in_battle, is_moving
 from .transport import Control, Device, Stopped, TransportUnavailable, discover_cli, instances
 from .vision import Vision
 
@@ -35,6 +38,8 @@ def _can_dispatch(obs):
         return False
     marker = marker_of(obs)
     return can_dispatch(marker) if marker is not None else obs.state in ("home", "outside", "recruiting")
+
+
 
 
 def pave_at_point(obs, target):
@@ -68,9 +73,12 @@ class Worker(QThread):
     event = Signal(str, object)
     completed = Signal()
 
-    # 2026-11-04：久未产出就按 20 分钟看一次兵力；武勋每 30 分钟读一次只作展示。
+    # 2026-11-04：久未产出就按 20 分钟看一次兵力；备用点自然征兵按 3 分钟抽查以及时达标回城；武勋每 30 分钟读一次只作展示。
     RECHECK_SECONDS = 1200
+    BACKUP_RECHECK_SECONDS = 180
     MERIT_INTERVAL = 1800
+    # 连续多轮仍无法识别游戏画面时自动暂停，防止整夜空转。
+    MAX_UNKNOWN_STREAK = 12
     # 拉线兵力缓存的刷新间隔：忙/可派且要按出击线判断时，超过这个秒数就完整读一次。
     LINE_STRENGTH_TTL = 180
     # 同一个拉线目标连续点不中多少次后判定该格不可用（被建筑/部队盖住或坐标失效）。
@@ -88,7 +96,6 @@ class Worker(QThread):
         self.retry_at = {}
         self.retry_reason = {}
         self.journal = None
-        self.bandits_available = False
         self.next_bandit_check = 0.0
         self.next_daily_check = {}
         self.initial_pending = set()
@@ -107,8 +114,15 @@ class Worker(QThread):
         self.wounded_probed = {}     # 刚看到重伤时先立刻读一次倒计时，避免干等 10 分钟
         self.merit_value = None      # 最近一次武勋读数
         self.merit_base = None       # 本次任务开始时的武勋
-        # 铺路快照沿用最近一次完整读数（兵力/伤情）；到点后不再为读数值多开一次总览。
+        # 铺路快照沿用最近一次完整读数（兵力/满兵上限/伤情）；到点后不再为读数值多开一次总览。
         self.pave_strength = {}
+        # 因兵力不足/一键补兵补不动而停止的铺路路线/队伍（单队停止，留在调动点/原地，不回主城）。
+        self.pave_finished = set()
+        self.pave_finished_teams = set()
+        self.pave_finished_reasons = {}
+        # 铺路上一轮角标与最近一次 busy 定位复核时间，用于区分“占领中”与“主城/营帐征兵中”。
+        self.pave_last_marker = {}
+        self.pave_busy_checked = {}
         # 拉线队的兵力缓存（完整读数，含读取时间；之后快照复用，必要时刷新）。
         self.line_snapshot = {}
         # 已知的拉线队满兵上限：不随派兵/调动清兵力缓存而丢失，避免城外可派队为了找回上限而飞镜头。
@@ -117,8 +131,6 @@ class Worker(QThread):
         self.line_failures = {}
         # 上一轮整帧角标状态：用于识别“刚回主城”并强制完整读一次兵力。
         self.line_last_marker = {}
-        # 拉线补不动回城后，等待下一轮调动到补兵点（营帐）。
-        self.line_backup = set()
         # 已回到主城、做过一次完整兵力复核的拉线队（避免整帧缓存把回城补兵误判成没补）。
         self.line_home_seen = set()
         # 已完成“最后一次调动”的拉线队；全部完成后只结束拉线模块，其他任务继续（用户 2026-11-15）。
@@ -126,6 +138,8 @@ class Worker(QThread):
         self.line_finished_reasons = {}
         self.line_recheck_at = {}
         self.line_target_blocked = {}
+        self.merit_refill_until: dict[str, tuple[float, int, int]] = {}
+        self.team_identities = {}    # 本轮运行已识别的阵容名（停止任务前不因轻量刷新丢失）
         self.merit_prev = None       # 上一次读数，用于单次增量
         self.next_merit_at = 0.0
         self.merit_failures = 0
@@ -133,12 +147,16 @@ class Worker(QThread):
         self.published = []
         # 本赛季实际拥有的主队槽位；None 表示尚未读取。启动时确认一次，运行期间固定。
         self.active_slots = None
+        # 亲卫槽位 1～3；None 表示尚未读取，空集合表示本赛季没有亲卫。
+        self.guard_slots = None
         self.roster_checked = False
         # 每次任务启动都重新核实主城坐标；不是每轮巡检都做。
         self.home_checked = False
         # 本次是否有实际刷武勋队；粮食恢复标记与 food_gate 只跟随它，
         # 讨贼/铺路/拉线不受粮食恢复约束（用户 2026-11-15）。
         self.merit_active = False
+        # 亲卫低兵力时的建筑内补兵等待/回城限频；亲卫没有一键补兵。
+        self.guard_refill_next = {}
         # 运行时热更新（武勋/拉线目标与备用征兵点）及立即唤醒机制。
         self._update_lock = threading.Lock()
         self._pending_update = None
@@ -174,11 +192,14 @@ class Worker(QThread):
         self.profile = new_profile
         if game is not None:
             game.p = self.profile
+            if changed and hasattr(game, "drop_view"):
+                game.drop_view()
         if "merit" in changed:
             for policy in self.profile.teams:
                 if policy.role == "merit":
                     self.retry_at.pop(policy.key, None)
                     self.retry_reason.pop(policy.key, None)
+                    self.merit_refill_until.pop(policy.key, None)
         if "line" in changed:
             self.line_target_blocked.clear()
             self.line_failures.clear()
@@ -210,7 +231,56 @@ class Worker(QThread):
         })
         return True
 
+    def _persist_auto_refill_sync(self, team_key: str, auto_refill: bool | None):
+        """将详情页已核实的自动补兵状态回写账号 profile.json，消除每次启动重复处理历史 auto_refill_pending。"""
+        folder = getattr(self, "folder", None)
+        if not isinstance(folder, Path) or folder.parent.name != "sessions":
+            return
+        profile_path = folder.parent.parent / "profile.json"
+        if not profile_path.is_file():
+            return
+        try:
+            raw = json.loads(profile_path.read_text(encoding="utf-8"))
+            teams = raw.get("teams")
+            if not isinstance(teams, list):
+                return
+            changed = False
+            for item in teams:
+                if not isinstance(item, dict):
+                    continue
+                item_key = f"{item.get('group', 'main')}:{item.get('slot', 1)}"
+                if item_key == team_key:
+                    if item.get("auto_refill") != auto_refill or item.get("auto_refill_pending") is not None:
+                        item["auto_refill"] = auto_refill
+                        item["auto_refill_pending"] = None
+                        changed = True
+                    break
+            if changed:
+                tmp = profile_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(profile_path)
+        except OSError:
+            pass
+        except Exception:
+            pass
+
     def publish(self, kind, value):
+        if kind == "auto_refill_synced" and isinstance(value, dict):
+            team_key = value.get("team")
+            if team_key:
+                self._persist_auto_refill_sync(str(team_key), value.get("auto_refill"))
+            return
+        if kind == "observation" and isinstance(value, dict):
+            key = value.get("key")
+            if key:
+                cache = getattr(self, "team_identities", None)
+                if cache is None:
+                    cache = self.team_identities = {}
+                ident = value.get("identity") or ""
+                if ident:
+                    cache[key] = ident
+                elif key in cache:
+                    value = {**value, "identity": cache[key]}
         if kind == "dispatch":
             self.orders += 1
         if kind != "preview":
@@ -265,11 +335,13 @@ class Worker(QThread):
         raise GameError(f"启动时未能核实主城坐标：{last_error or '未读到主城'}")
 
     def ensure_roster(self, game):
-        """启动时读一次游戏部队列表，确认本次运行实际有几支主队。
+        """启动时读一次游戏部队列表，确认本次运行实际有几支主队和亲卫。
 
         用户 2026-11-08：队伍数量是启动时的事实，运行期间不变；以游戏左侧
         “部队一/二/…”为准，不看右侧头像。读不到就重试几次，仍读不到才停止，
         绝不按配置里的 5 队去点空槽位。
+        2026-11-26：亲卫是第二页，按“有没有第 2 页”决定是否读取；没有亲卫
+        必须是稳定结果（空集合），不能因此停止主队，也不能误读主城页。
         """
         if self.active_slots is not None:
             return self.active_slots
@@ -306,39 +378,141 @@ class Worker(QThread):
             self.control.sleep(1)
         if self.active_slots is None:
             raise GameError(f"未能从游戏部队列表确认本次队伍：{last_error or '未读到行'}")
-        configured = sorted(t.slot for t in self.profile.teams
-                            if t.group == "main" and t.participating)
-        missing = [slot for slot in configured if slot not in self.active_slots]
+        # 亲卫页：先看当前页码是不是两页。没有第 2 页就是“本赛季没有亲卫”，
+        # 这是正常结果；只有确实存在第 2 页时才去切页读取。
+        self.guard_slots = set()
+        image = getattr(game, "last_image", None)
+        if image is None and callable(getattr(game, "capture", None)):
+            image = game.capture()
+        vision = getattr(game, "v", None)
+        pager_fn = getattr(vision, "avatar_pager", None)
+        pager = pager_fn(image) if callable(pager_fn) and image is not None else None
+        if not (isinstance(pager, tuple) and len(pager) == 2
+                and all(isinstance(value, int) for value in pager)):
+            pager = None
+        if pager is not None and pager[1] >= 2:
+            guard_error = ""
+            for attempt in range(2):
+                self.control.checkpoint()
+                try:
+                    game.read_roster(1, "guard")
+                except (TeamAbsent, RecognitionUnavailable, GameError) as exc:
+                    guard_error = str(exc)
+                    game.ensure_sandbox()
+                    self.control.sleep(1)
+                    continue
+                if game.guard_slots is not None:
+                    self.guard_slots = set(game.guard_slots)
+                    break
+            game.restore_main_page()
+            if not self.guard_slots and guard_error:
+                # 不因为亲卫读不清而停止主队；本轮跳过亲卫，日志留证（成功日志已由 note_team_roster 输出）。
+                game.log(f"亲卫页存在但未读到有效行（{guard_error}）；本次跳过亲卫，主队照常", "WARN")
+        else:
+            game.log("右侧头像列只有一页，本次没有亲卫队", "INFO")
+        game.guard_slots = set(self.guard_slots)
+        configured = sorted((t.group, t.slot) for t in self.profile.teams
+                            if t.group in ("main", "guard") and t.participating)
+        missing_main = [slot for group, slot in configured
+                        if group == "main" and slot not in self.active_slots]
+        missing_guard = [slot for group, slot in configured
+                         if group == "guard" and slot not in self.guard_slots]
         message = (f"本次启动确认 {len(self.active_slots)} 支主队"
-                   f"（槽位 {sorted(self.active_slots)}）；按实际队伍工作，运行期间不再重读")
-        if missing:
-            message += f"；配置中的 {missing} 队当前没有，已跳过"
+                   f"（槽位 {sorted(self.active_slots)}）、{len(self.guard_slots)} 支亲卫"
+                   f"（槽位 {sorted(self.guard_slots)}）；按实际队伍工作，运行期间不再重读")
+        if missing_main:
+            message += f"；配置中的主城 {missing_main} 队当前没有，已跳过"
+        if missing_guard:
+            message += f"；配置中的亲卫 {missing_guard} 队当前没有，已跳过"
+        guard_bandits = [t.display for t in self.profile.teams
+                         if t.group == "guard" and t.role == "bandits"
+                         and self.team_present(t.key)]
+        if guard_bandits:
+            game.log(f"{'、'.join(guard_bandits)}：游戏不允许亲卫执行讨伐（讨贼），"
+                     f"本队不会参与讨贼；请改到刷武勋/拉线/铺路", "WARN")
         game.log(message, "INFO")
+        if callable(getattr(game, "_emit_team_presence", None)):
+            game._emit_team_presence()
         self.merit_active = any(t.role == "merit" and self.team_present(t.key)
                                 for t in self.profile.teams)
         game.food_gate = self.merit_active
         return self.active_slots
 
+    def _publish_hud_markers(self, game, hud, *, at=None):
+        """整帧读完主城/亲卫右侧角标后，第一时间把所有读到有效角标的队伍状态批量同步给界面。
+
+        避免多模块逐队串行操作耗时数分钟时，界面“轮到哪队才刷哪队”或跳过冷却队不刷新。
+        """
+        if not hud:
+            return
+        frame_at = time.time() if at is None else at
+        ui_policies = [t for t in self.active_policies(self.profile.teams) if t.role != "hidden"]
+        remembered = getattr(game, "remembered_identity", None)
+        for policy in ui_policies:
+            marker = self._hud_marker(hud, policy)
+            if not marker:
+                continue
+            mstate = marker.get("state")
+            if not mstate:
+                continue
+            until = self.wounded_until.get(policy.key)
+            wounded = mstate == "wounded"
+            remaining = max(0, math.ceil(until - frame_at)) if wounded and until else None
+            note = marker.get("reason", "角标未识别") if mstate == "unknown" else "整帧角标快照"
+            raw_ident = remembered(policy.key) if callable(remembered) else ""
+            ident = raw_ident if isinstance(raw_ident, str) else ""
+            obs = Observation(
+                policy.key,
+                state=LEGACY_STATE.get(mstate, "unknown"),
+                wounded=True if wounded else None,
+                injury_seconds=remaining,
+                note=note,
+                marker_state=mstate,
+                marker_label=marker.get("label", ""),
+                marker_confidence=marker.get("confidence"),
+                marker_at=frame_at,
+                identity=ident,
+                observed_at=frame_at,
+            )
+            self.publish("observation", obs.__dict__)
+
+    @staticmethod
+    def _hud_marker(hud, policy):
+        """整帧角标按 main:N/guard:N 键取；兼容旧 reader 的整数槽位键。"""
+        if not hud:
+            return None
+        if policy.key in hud:
+            return hud[policy.key]
+        if policy.group == "main":
+            return hud.get(policy.slot)
+        return None
+
     def team_present(self, key):
-        """配置里的队伍键是否在当前实际队伍中；只对 main:N 生效。"""
+        """配置里的队伍键是否在当前实际队伍中；主城、亲卫分别判断。
+
+        启动确认之前主城按“配置里存在”处理（旧行为，测试和首轮读取依赖）；
+        亲卫在确认之前一律不派兵，避免把尚未读到的亲卫当成拥有。
+        """
         text = str(key)
-        if not text.startswith("main:"):
-            return True
+        group, _, raw = text.partition(":")
         try:
-            slot = int(text.split(":", 1)[1])
+            slot = int(raw)
         except ValueError:
             return True
-        # None 只出现在启动确认之前；正式批次开始前 ensure_roster 一定已经写入集合。
-        return self.active_slots is None or slot in self.active_slots
+        if group == "main":
+            return self.active_slots is None or slot in self.active_slots
+        if group == "guard":
+            return self.guard_slots is not None and slot in self.guard_slots
+        return False
 
     def active_policies(self, policies):
-        """只保留主城队伍里本次部队列表实际存在的那几支。
+        """只保留本次部队列表实际存在的主城/亲卫队伍。
 
         启动确认之前返回空列表，绝不回退到“配置里有 5 队”。
         """
         if self.active_slots is None:
             return []
-        return [t for t in policies if t.group == "main" and self.team_present(t.key)]
+        return [t for t in policies if t.group in ("main", "guard") and self.team_present(t.key)]
 
     @staticmethod
     def has_merit_team(policies):
@@ -352,7 +526,7 @@ class Worker(QThread):
         team_present 过滤。拉线队在场也读（仅展示），但不因此打开粮食门槛——
         food_gate 仍只跟随刷武勋（见 has_merit_team / food_recovery_state）。
         """
-        return any(t.group == "main" and t.role in ("merit", "line")
+        return any(t.group in ("main", "guard") and t.role in ("merit", "line")
                    and self.team_present(t.key) for t in self.profile.teams)
 
     def food_recovery_state(self, policies, grain, stored=False):
@@ -380,9 +554,10 @@ class Worker(QThread):
             if self.command == "pave-reset":
                 self.journal = Journal(self.folder.parent / "runtime.sqlite", self._scope())
                 for route in self.profile.pave_routes:
-                    if not route.team:
+                    route_teams = pave_route_teams(self.profile, route)
+                    if not route_teams:
                         continue
-                    if self.journal.pending(route.team):
+                    if any(self.journal.pending(team.key) for team in route_teams):
                         self.publish("log", {"time": datetime.now().strftime("%H:%M:%S"), "level": "WARN",
                                              "message": f"路线 {route.name} 的队伍有待核对命令，先核对再重置"})
                         continue
@@ -466,7 +641,7 @@ class Worker(QThread):
                         game.reconnect_game(game.last_image)
                     elif page == "sandbox":
                         break
-                    elif page in ("worldmap", "city_buildings", "team", "overview", "deployment", "city", "affairs", "war", "rally", "reserve", "drill", "campaign", "activity", "welfare", "visit", "visit_result", "channel_menu", "territory", "monthly_claimed", "dismissible_overlay", "war_summary", "chat", "guide", "alliance", "bandit_assist_confirm", "camp_recruit_list", "camp_recruit", "navigable_page"):
+                    elif page in ("worldmap", "city_buildings", "team", "overview", "deployment", "retreat_destination", "city", "affairs", "war", "rally", "reserve", "drill", "campaign", "activity", "welfare", "visit", "visit_result", "channel_menu", "territory", "monthly_claimed", "dismissible_overlay", "war_summary", "chat", "guide", "alliance", "bandit_assist_confirm", "camp_recruit_list", "camp_recruit", "navigable_page"):
                         try:
                             game.ensure_sandbox()
                         except NetworkRecovered as exc:
@@ -528,7 +703,7 @@ class Worker(QThread):
             if self.command == "review":
                 self.ensure_roster(game)
                 for policy in self.profile.teams:
-                    if policy.group != "main" or not self.team_present(policy.key):
+                    if policy.group not in ("main", "guard") or not self.team_present(policy.key):
                         continue
                     obs = game.scan_team(policy)
                     if obs.state in ("home", "wounded") and obs.strength is not None:
@@ -543,7 +718,7 @@ class Worker(QThread):
             if self.command == "return":
                 self.ensure_roster(game)
                 for policy in self.profile.teams:
-                    if policy.group != "main" or not self.team_present(policy.key) or not self.journal.phase(policy.key):
+                    if policy.group not in ("main", "guard") or not self.team_present(policy.key) or not self.journal.phase(policy.key):
                         continue
                     obs = self.observe_team(game, policy)
                     if obs is None:
@@ -560,10 +735,19 @@ class Worker(QThread):
                 return
             food_recovery = self.journal.flag("food_recovery") if self.profile.food_enabled else False
             hide_checked = False
+            float_checked = False
+            unknown_streak = 0
             started = time.monotonic()
             while True:
                 self.control.checkpoint()
                 self.apply_pending_updates(game)
+                if (not float_checked and self.command == "run" and not self.dry_run
+                        and str(getattr(self.profile, "package", "") or "").endswith(".mi")):
+                    float_checked = True
+                    try:
+                        game.dismiss_channel_float()
+                    except Exception as exc:
+                        game.log(f"启动清理小米悬浮球未完成：{exc}；继续运行", "WARN")
                 if (not hide_checked and self.command == "run" and not self.dry_run
                         and self.profile.hide_before_run):
                     try:
@@ -576,6 +760,8 @@ class Worker(QThread):
                             game.log("游戏隐藏状态暂未读清，下一轮再试", "INFO")
                         else:
                             hide_checked = True
+                            # 清零冷启动 calibrate_home 进内城留下的旧标记，避免紧接着下一行立刻重开第二遍隐藏面板。
+                            game.city_visited = False
                 # F2：游戏进出主城会自己关掉隐藏；回到沙盘后立刻重核一次（用户确认“够用”）。
                 if (hide_checked and game.city_visited and self.command == "run" and not self.dry_run
                         and self.profile.hide_before_run):
@@ -618,7 +804,7 @@ class Worker(QThread):
                     if self.command == "run" and not self.dry_run and self.merit_read_due():
                         self.check_merit(game)
                     # 讨贼独立成队，按周期检查；武勋批次不因讨贼插入而中断。
-                    if self.command == "run" and self.bandits_due() and any(t.role == "bandits" for t in policies):
+                    if self.command == "run" and self.bandits_due() and any(t.role == "bandits" and t.group == "main" for t in policies):
                         # 讨贼加入不受粮食恢复约束：粮食恢复只拦刷武勋新出征和备用调动。
                         self.check_bandits(game)
                     limited = self.order_limit_reached()
@@ -642,7 +828,7 @@ class Worker(QThread):
                         limited = self.process_team_batch(game, batch_policies, food_recovery)
                     if self.command == "run" and not self.dry_run:
                         # 铺路路线独立推进：到达当前段才派下一段，不占武勋批次。
-                        # 粮食恢复不约束铺路和拉线（用户 2026-11-15）。
+                        # 粮食恢复不约束铺路与拉线（用户 2026-11-15）。
                         self.process_pave(game)
                         # 拉线独立推进：单坐标反复拉，独立于刷武勋与铺路。
                         self.apply_pending_updates(game)
@@ -659,7 +845,7 @@ class Worker(QThread):
                     if self.command == "run" and not self.dry_run:
                         # 讨贼专用队的状态读取放在武勋连续派出之后。
                         reserved = self.pave_team_keys()
-                        self.process_team_batch(game, [t for t in policies if t.role == "bandits" and t.key not in reserved
+                        self.process_team_batch(game, [t for t in policies if t.role == "bandits" and t.group == "main" and t.key not in reserved
                             and (self.bandits_enabled_today() or self.journal.pending(t.key) or self.journal.phase(t.key) == "bandits")], food_recovery)
                     if self.command == "run":
                         # 部队先行动；每轮最多一个有界日常流程，不占住沙盘反复签到。
@@ -670,6 +856,7 @@ class Worker(QThread):
                         self.publish("status", "部队读取完成")
                         return
                     image = game.ensure_sandbox()
+                    unknown_streak = 0
                     self.publish("preview", image)
                     self.publish("status", f"等待下一次检查 · {self.profile.poll_seconds} 秒")
                     self.wait_for_next_check(game)
@@ -677,6 +864,7 @@ class Worker(QThread):
                     self.recover_transport(game, device, exc)
                     continue
                 except NetworkRecovered as exc:
+                    unknown_streak = 0
                     game.log(str(exc), "WARN")
                     continue
                 except RecognitionUnavailable as exc:
@@ -685,9 +873,11 @@ class Worker(QThread):
                     # 2026-11-10 用户：跨天/活动等已识别弹层要自行关闭后继续铺路，不靠人工。
                     try:
                         game.ensure_sandbox(recover_navigation=True)
+                        unknown_streak = 0
                         game.log(f"{exc}；已关闭已识别弹层并继续监控", "INFO")
                     except NetworkRecovered as recover_exc:
                         # 含子类 NavigationRecovered：断线重连或意外页面已返回沙盘，直接重读现场。
+                        unknown_streak = 0
                         game.log(str(recover_exc), "WARN")
                         continue
                     except RecognitionUnavailable as recover_exc:
@@ -696,14 +886,22 @@ class Worker(QThread):
                         try:
                             recovered = game.deselect_unknown_page()
                         except NetworkRecovered as net_exc:
+                            unknown_streak = 0
                             game.log(str(net_exc), "WARN")
                             continue
                         except GameError:
                             raise
                         if recovered:
+                            unknown_streak = 0
                             game.log(f"{exc}；左右滑动取消选中后回到沙盘，继续监控", "INFO")
                             continue
+                        unknown_streak += 1
                         game.log(f"{exc}；弹层暂未读清（{recover_exc}），等待重读", "WARN")
+                        max_streak = max(1, int(getattr(self, "MAX_UNKNOWN_STREAK", 12)))
+                        if unknown_streak >= max_streak:
+                            raise GameError(
+                                f"连续 {unknown_streak} 轮无法识别游戏画面，已暂停操作，请检查模拟器是否被未知弹窗遮挡"
+                            ) from recover_exc
                     except GameError:
                         raise
                     self.publish("status", f"等待重新识别 · {self.profile.poll_seconds} 秒后重试")
@@ -823,16 +1021,17 @@ class Worker(QThread):
                 self.journal.set_phase(policy.key,"")
             elif obs.state in ("marching", "returning", "guarding", "wounded"):
                 self.journal.finish(ident,"accepted","后续实时观测确认队伍已行动/重伤返回")
-                self.journal.set_phase(policy.key,"backup" if kind == "transfer" else "returning" if kind == "return" else "bandits" if kind == "bandits" else "line" if kind == "line" else "guarding" if obs.state == "guarding" and kind == "merit" else "merit")
-            elif kind in ("merit", "transfer", "bandits", "line") and obs.state in ("outside", "recruiting") and obs.strength is not None and obs.wounded is False:
+                self.journal.set_phase(policy.key,"pave" if kind == "pave_transfer" else "backup" if kind == "transfer" else "returning" if kind == "return" else "bandits" if kind == "bandits" else "line" if kind == "line" else "guarding" if obs.state == "guarding" and kind == "merit" else "merit")
+            elif kind in ("merit", "transfer", "pave_transfer", "bandits", "line") and obs.state in ("outside", "recruiting") and obs.strength is not None and obs.wounded is False:
                 self.journal.finish(ident,"accepted","实时队伍详情确认已在城外到达或征兵")
-                self.journal.set_phase(policy.key,"backup" if kind == "transfer" else "bandits" if kind == "bandits" else "line" if kind == "line" else "merit")
+                self.journal.set_phase(policy.key,"pave" if kind == "pave_transfer" else "backup" if kind == "transfer" else "bandits" if kind == "bandits" else "line" if kind == "line" else "merit")
             elif kind != "pave" and obs.state == "home" and obs.strength is not None and obs.wounded is False and time.time()-created >= self.profile.retry_seconds:
                 # 讨贼加入成功会让队伍立刻出城；冷却后仍在主城说明未提交（如满员未消耗），
                 # 结清为 rejected 允许重试，不再永久锁定该队。
                 self.journal.finish(ident,"rejected","冷却后现场确认在主城，没有未结束的出征")
                 game.log(f"{policy.display} 的未确认命令已核对：队伍仍在主城，下一轮按策略自动重试","INFO")
-        if obs.state == "home" and self.journal.phase(policy.key) in ("backup", "returning", "bandits", "guarding", "line"):
+        reset_phases = ("backup", "returning", "bandits", "guarding", "line")
+        if obs.state == "home" and self.journal.phase(policy.key) in reset_phases:
             self.journal.set_phase(policy.key, "")
         return obs
 
@@ -840,20 +1039,22 @@ class Worker(QThread):
         """铺路专用观测：等待途中只读角标/坐标/重伤，到点才用完整读数派兵。
 
         用户 2026-11-10：阶段点之间要尽快衔接，等待期间不要做无意义操作。
-        完整观测给出本段出发时的兵力与伤情；之后的行军/占领期沿用该读数。
+        完整观测给出本段出发时的兵力、满兵上限与伤情；之后的行军/占领期沿用该读数。
         """
         cached = self.pave_strength.get(policy.key)
         if full or cached is None:
             obs = self.observe_team(game, policy)
             if obs is not None and obs.strength is not None:
-                self.pave_strength[policy.key] = (obs.strength, obs.wounded)
+                self.pave_strength[policy.key] = (obs.strength, obs.maximum, obs.wounded)
             return obs
         obs = (game.scan_pave_team(policy) if hasattr(game, "scan_pave_team")
                else self.observe_team(game, policy))
         if obs.strength is None:
             obs.strength = cached[0]
+        if obs.maximum is None and len(cached) >= 3:
+            obs.maximum = cached[1]
         if obs.wounded is None:
-            obs.wounded = cached[1]
+            obs.wounded = cached[2] if len(cached) >= 3 else cached[1]
         return obs
 
     def team_decision(self, game, policy, obs, food_recovery):
@@ -870,6 +1071,68 @@ class Worker(QThread):
         if decision.action not in ("wait", "bandits") and time.time() < self.retry_at.get(policy.key, 0):
             return Decision(reason=self.retry_reason.get(policy.key, "等待操作间隔") + "；稍后自动重读并重试")
         return decision
+
+    def guard_refill_wait(self, game, policy, obs):
+        """亲卫低兵力专用：建筑内等自动补兵，不在建筑内就先回城；绝不点一键补兵。
+
+        返回 True 表示本队本轮已处理（等待或回城），调用方不要再派兵。
+        """
+        if policy.group != "guard":
+            return False
+        if obs is None:
+            return True
+        marker = getattr(obs, "marker_state", None)
+        if ((marker and (is_moving(marker) or is_in_battle(marker) or marker in ("wounded", "guard", "entrust")))
+                or obs.wounded or obs.state in ("marching", "returning", "fighting", "guarding")):
+            return True
+        if obs.strength is None or obs.maximum is None:
+            # 亲卫不能用“未知就按满兵”处理：读不到兵力/上限先等现场重读。
+            self.log_once(f"guard-strength-unknown:{policy.key}",
+                          f"{policy.display} 亲卫兵力/上限未读到，本轮不派兵", every=600)
+            self.publish("decision", {"team": policy.key, "action": "wait",
+                                      "reason": "亲卫兵力/上限未读到，等待现场重读"})
+            return True
+        if obs.strength >= policy.threshold(obs.maximum):
+            self.guard_refill_next.pop(policy.key, None)
+            return False
+        now = time.time()
+        if now < self.guard_refill_next.get(policy.key, 0):
+            return True
+        interval = getattr(self, "GUARD_RECRUIT_CHECK_INTERVAL", 600.0)
+        self.guard_refill_next[policy.key] = now + interval
+        if guard_at_refill_building(self.profile, policy, obs):
+            if obs.auto_refill is False:
+                self.log_once(f"guard-refill-off:{policy.key}",
+                              f"{policy.display} 兵力 {obs.strength}/{obs.maximum} 低于出击线，"
+                              f"建筑内自动补兵未开启；亲卫不能用预备兵，请在游戏里开启后等待",
+                              "WARN", every=1800)
+            elif obs.auto_refill is None:
+                self.log_once(f"guard-refill-unknown:{policy.key}",
+                              f"{policy.display} 兵力低于出击线，建筑内自动补兵状态未读到；"
+                              f"先按等待处理，请确认游戏里已勾选", "WARN", every=1800)
+            else:
+                self.log_once(f"guard-refill-wait:{policy.key}",
+                              f"{policy.display} 兵力 {obs.strength}/{obs.maximum} 低于出击线，"
+                              f"已在建筑内等自动补兵（亲卫没有一键补兵）", every=600)
+            self.publish("decision", {"team": policy.key, "action": "wait",
+                                      "reason": "亲卫建筑内自动补兵中，等待兵力恢复"})
+            return True
+        if obs.location is None:
+            self.log_once(f"guard-refill-noloc:{policy.key}",
+                          f"{policy.display} 兵力低于出击线，但坐标未读到，暂不点回城", "WARN", every=600)
+            return True
+        try:
+            game.recall(policy, obs, manual=True)
+        except GameError as exc:
+            self.log_once(f"guard-refill-recall:{policy.key}",
+                          f"{policy.display} 亲卫补兵需回建筑，回城未完成：{exc}", "WARN", every=600)
+        else:
+            self.log_once(f"guard-refill-recall-ok:{policy.key}",
+                          f"{policy.display} 兵力 {obs.strength}/{obs.maximum} 低于出击线，"
+                          f"已请求回城，到建筑内等自动补兵（亲卫没有一键补兵）", every=600)
+        self.publish("decision", {"team": policy.key, "action": "wait",
+                                  "reason": "亲卫低于出击线，回建筑内自动补兵"})
+        return True
 
     def defer_team(self, key, error):
         delay = (self.unconfirmed_delay(key) if isinstance(error, DispatchUnconfirmed)
@@ -927,6 +1190,12 @@ class Worker(QThread):
             return now >= until and self.take_recheck(key, now, 60)
         if until is not None and now < until:
             return False
+        if state == "busy" and self.journal is not None and self.journal.phase(key) == "backup":
+            gap = getattr(self, "BACKUP_RECHECK_SECONDS", 180)
+            last_b = max(self.last_progress.get(key, 0.0), self.started_at)
+            if now - last_b < gap:
+                return False
+            return self.take_recheck(key, now, gap)
         last = max(self.last_progress.get(key, 0.0), self.started_at)
         if now - last < self.RECHECK_SECONDS:
             return False
@@ -975,12 +1244,12 @@ class Worker(QThread):
         delta = value - self.merit_base
         step = value - previous if previous is not None else 0
         # 游戏按“x.x万”显示时读数只能精确到 0.1 万；展示时标“约”，不做跨精度换算。
-        unit = 10000000 if "亿" in text else 10000 if "万" in text else 1
+        unit = 100000000 if "亿" in text else 10000 if "万" in text else 1
         self.publish("merit", {"value": value, "text": text, "base": self.merit_base,
                                "delta": delta, "step": step, "unit": unit})
         game.log(f"武勋 {text}；本次任务累计 {delta:+d}", "INFO")
 
-    def process_team_batch(self, game, policies, food_recovery=False, refresh_stale=True):
+    def process_team_batch(self, game, policies, food_recovery=False):
         if policies and self.command == "run" and not self.dry_run and getattr(game, "account_checked", None) is False:
             if not game.verify_account():
                 raise RecognitionUnavailable("账号与主城尚未核对通过，等待下一轮重读")
@@ -988,22 +1257,37 @@ class Worker(QThread):
         # 快路径（0.7.2+）：先一帧读出本次部队列表里各队状态，只对"可能派出/有待核对订单"的队读详情。
         # 忙碌、行军、驻守等队伍本轮不派兵，没必要再逐队开详情，省掉分钟级扫描。
         markers = {}
-        fast = self.command == "run" and not self.dry_run and hasattr(game, "read_all_marker_states")
+        fast = bool(policies) and self.command == "run" and not self.dry_run and hasattr(game, "read_all_marker_states")
         frame_at = None
         if fast:
-            markers = game.read_all_marker_states()
+            groups = tuple(sorted({p.group for p in policies if p.group in ("main", "guard")}))
+            try:
+                markers = game.read_all_marker_states(groups=groups)
+            except TypeError:
+                markers = game.read_all_marker_states()
             if not markers:
                 self.publish("diagnostic", {"stage": "marker_batch", "result": "整帧角标不可用，退回逐队读取"})
             else:
                 frame_at = time.time()
 
         forced = set()
+        now_scan = time.time()
 
         def needs_scan(policy):
             if not markers:
                 return True
-            marker = markers.get(policy.slot)
-            if needs_detail(marker, self.journal.pending(policy.key)):
+            marker = self._hud_marker(markers, policy)
+            has_pending = bool(self.journal.pending(policy.key))
+            if (policy.role != "bandits" and not has_pending
+                    and now_scan < self.retry_at.get(policy.key, 0)):
+                return False
+            refill_map = getattr(self, "merit_refill_until", None)
+            refill_state = refill_map.get(policy.key) if refill_map else None
+            if (policy.role == "merit" and not has_pending
+                    and marker and marker.get("state") in ("idle", "training")
+                    and refill_state is not None and now_scan < refill_state[0]):
+                return False
+            if needs_detail(marker, has_pending):
                 return True
             if self.recheck_due(policy.key, marker):
                 forced.add(policy.key)
@@ -1036,7 +1320,7 @@ class Worker(QThread):
             ui_policies = [t for t in self.active_policies(self.profile.teams) if t.role != "hidden"]
             for policy in ui_policies:
                 self.control.checkpoint()
-                marker = markers.get(policy.slot)
+                marker = self._hud_marker(markers, policy)
                 if not marker:
                     continue
                 self.publish("observation", marker_observation(policy, marker, frame_at).__dict__)
@@ -1045,22 +1329,31 @@ class Worker(QThread):
             for policy in policies:
                 self.control.checkpoint()
                 if fast and not scan_needed[policy.key]:
-                    marker = markers[policy.slot]
+                    marker = self._hud_marker(markers, policy)
                     obs = marker_observation(policy, marker, frame_at or time.time())
+                    refill_map = getattr(self, "merit_refill_until", None)
+                    refill_state = refill_map.get(policy.key) if refill_map else None
+                    now_obs = time.time()
+                    if refill_state is not None and now_obs < refill_state[0]:
+                        obs.strength, obs.maximum, obs.wounded = refill_state[1], refill_state[2], False
+                        obs.note = "主城低兵力补兵等待中，暂免重开详情"
+                    elif policy.role != "bandits" and now_obs < self.retry_at.get(policy.key, 0):
+                        obs.note = f"{self.retry_reason.get(policy.key, '等待操作间隔')}；冷却中暂免重开详情"
                     self.note_progress(policy, obs)
                     observations.append((policy, obs))
                     continue
                 obs = self.observe_team(game, policy,
-                                        marker_hint=markers.get(policy.slot) if markers else None)
+                                        marker_hint=self._hud_marker(markers, policy) if markers else None)
                 if obs is None:
                     continue
                 self.note_progress(policy, obs)
                 observations.append((policy, obs))
         batch = getattr(game, "team_reading_batch", None)
-        if batch is None:
+        scan_policies = [p for p in policies if not fast or scan_needed.get(p.key)]
+        if batch is None or not scan_policies:
             read_batch()
         else:
-            with batch(policies):
+            with batch(scan_policies):
                 read_batch()
         if observations:
             group = tuple(sorted(p.key for p, _ in observations))
@@ -1086,6 +1379,21 @@ class Worker(QThread):
         for policy, obs, planned in plans:
             self.control.checkpoint()
             decision = self.team_decision(game,policy,obs,food_recovery)
+            if scan_needed.get(policy.key) and policy.role == "merit":
+                refill_map = getattr(self, "merit_refill_until", None)
+                if refill_map is None:
+                    self.merit_refill_until = refill_map = {}
+                floor = policy.threshold(obs.maximum) if obs.maximum else 0
+                grain_val = getattr(game, "grain", None)
+                has_grain = isinstance(grain_val, (int, float))
+                if (decision.action == "wait" and obs.state == "home" and obs.wounded is False
+                        and obs.strength is not None and obs.maximum and obs.strength < floor
+                        and ((isinstance(obs.reserve, (int, float)) and obs.reserve < floor - obs.strength)
+                             or (has_grain and grain_val < max(20000, self.profile.food_low)))):
+                    wait_s = 300.0 if (has_grain and grain_val < 20000) else 180.0
+                    refill_map[policy.key] = (time.time() + wait_s, obs.strength, obs.maximum)
+                else:
+                    refill_map.pop(policy.key, None)
             self.publish("decision", {"team":policy.key,"action":decision.action,"reason":decision.reason})
             # 讨贼队的补兵开关归使用者自己管：不达标就跳过，但一小时最多提醒一次原因。
             if (policy.role == "bandits" and decision.action == "wait"
@@ -1125,6 +1433,25 @@ class Worker(QThread):
                             game.ensure_sandbox()
                             if self.journal.pending(policy.key):
                                 break
+                elif decision.action == "guard_return":
+                    # 亲卫不能用主队“够兵才回城”的条件：低于出击线也要回建筑补兵。
+                    if obs.location is None or obs.wounded is not False:
+                        self.log_once(policy.key + ":guard-return",
+                                      f"{policy.display} 亲卫低于出击线，但坐标/伤情未读到；本轮不点回城",
+                                      every=600)
+                    else:
+                        try:
+                            game.recall(policy, obs, manual=True)
+                        except NetworkRecovered:
+                            raise
+                        except GameError as exc:
+                            failure = exc
+                            game.log(f"{policy.display} 亲卫回城补兵未完成：{exc}", "WARN")
+                            game.ensure_sandbox()
+                        else:
+                            dispatched.add(policy.key)
+                            self.last_progress[policy.key] = time.time()
+                            game.log(f"{policy.display} 亲卫低于出击线，已请求回城等建筑内自动补兵", "INFO")
                 elif decision.action == "return":
                     if obs.location is None:
                         # 坐标没读到就不点回城：宁可下一轮重读，也不在不确定位置点箭头。
@@ -1175,7 +1502,12 @@ class Worker(QThread):
         for policy, obs, planned in plans:
             label = obs.marker_label or labels.get(obs.state, obs.state or "未知")
             states.append(f"{policy.key}={label}")
-            if policy.role not in ("merit", "line", "bandits") or policy.key in dispatched or not _can_dispatch(obs):
+            refill_map = getattr(self, "merit_refill_until", None)
+            refill_state = refill_map.get(policy.key) if refill_map else None
+            if (policy.role not in ("merit", "line", "bandits")
+                    or policy.key in dispatched
+                    or not _can_dispatch(obs)
+                    or (refill_state is not None and time.time() < refill_state[0])):
                 self.idle_rounds.pop(policy.key, None)
                 continue
             rounds = self.idle_rounds.get(policy.key, 0) + 1
@@ -1207,22 +1539,25 @@ class Worker(QThread):
         """
         keys = set()
         for route in self.profile.pave_routes:
-            if not route.team or not route.points:
+            if not route.points:
                 continue
-            if not self.team_present(route.team):
+            route_teams = [t for t in pave_route_teams(self.profile, route) if self.team_present(t.key)]
+            if not route_teams:
                 continue
             progress = self.journal.pave_progress(route.name)
             if progress["fingerprint"] and progress["fingerprint"] != self.pave_fingerprint(route):
-                keys.add(route.team)
+                for team in route_teams:
+                    keys.add(team.key)
                 continue
             if progress["status"] == "done" or progress["idx"] >= len(route.points):
                 continue
-            keys.add(route.team)
+            for team in route_teams:
+                keys.add(team.key)
         return keys
 
     @staticmethod
     def pave_fingerprint(route):
-        payload = json.dumps({"team": route.team, "points": route.points},
+        payload = json.dumps({"points": route.points},
                              ensure_ascii=False, sort_keys=True)
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -1233,6 +1568,13 @@ class Worker(QThread):
         return {"route": route.name, "team": team, "done": idx,
                 "total": len(route.points), "status": status, "next": nxt}
 
+    def _clear_pave_route_retries(self, route_name: str):
+        self.retry_at.pop(f"pave:{route_name}", None)
+        prefix = f"pave:{route_name}:"
+        for key in list(self.retry_at):
+            if key.startswith(prefix):
+                self.retry_at.pop(key, None)
+
     def _advance_pave(self, route, policy, idx, fingerprint, note="", intent=None, intent_status="rejected"):
         new_idx = idx + 1
         status = "done" if new_idx >= len(route.points) else "idle"
@@ -1240,13 +1582,22 @@ class Worker(QThread):
             self.journal.settle_pave(intent, intent_status, route.name, new_idx, status, note)
         else:
             self.journal.set_pave(route.name, new_idx, status, note, fingerprint=fingerprint)
-        self.retry_at.pop(f"pave:{route.name}", None)
-        self.publish("pave", self.pave_event(route, policy.key, new_idx, status))
+        self._clear_pave_route_retries(route.name)
+        published_teams = []
+        for team in pave_route_teams(self.profile, route):
+            self.publish("pave", self.pave_event(route, team.key, new_idx, status))
+            published_teams.append(team.key)
+        if policy.key not in published_teams:
+            self.publish("pave", self.pave_event(route, policy.key, new_idx, status))
         return new_idx, status
 
-    def _recover_pave(self, game, policy, route, progress):
-        """dispatching：订单已写但结果未知。只按现场核对，不重发。"""
-        idx, intent, origin = progress["idx"], progress["intent"], progress["origin"]
+    def _recover_pave(self, game, policy, route, progress, *, team_intent=None, team_created=None):
+        """dispatching / 本队未决铺路单：订单已写但结果未知。只按现场核对，不重发。"""
+        idx = progress["idx"]
+        intent = team_intent or progress["intent"]
+        owns_route_intent = bool(intent and intent == progress.get("intent"))
+        origin = progress["origin"] if owns_route_intent else ""
+        updated_at = progress.get("updated", 0) if owns_route_intent else (team_created or 0.0)
         target = tuple(route.points[idx][:2]) if idx < len(route.points) else None
         obs = self.observe_team(game, policy)
         marker = marker_of(obs)
@@ -1256,6 +1607,13 @@ class Worker(QThread):
                 origin_point = tuple(int(v) for v in origin.split(",", 1))
             except ValueError:
                 origin_point = None
+
+        def _settle_team_only(status, route_status, note):
+            if owns_route_intent:
+                self.journal.settle_pave(intent, status, route.name, idx, route_status, note)
+            else:
+                self.journal.finish(intent, status, note)
+
         if target and pave_at_point(obs, target):
             _new_idx, status = self._advance_pave(
                 route, policy, idx, progress["fingerprint"], "恢复核对：已在目标点停留", intent, "accepted")
@@ -1263,281 +1621,571 @@ class Worker(QThread):
             return obs
         elif marker == "busy":
             # 占领、建筑内自然征兵等：队伍确实已经动了，只是还没停在目标点。
-            self.journal.settle_pave(intent, "accepted", route.name, idx, "running",
-                                     "恢复核对：队伍处于忙碌（占领/征兵等），按现场等待")
+            _settle_team_only("accepted", "running", "恢复核对：队伍处于忙碌（占领/征兵等），按现场等待")
         elif obs.state in ("marching", "returning", "guarding", "wounded", "active", "paving", "occupying", "fighting"):
-            self.journal.settle_pave(intent, "accepted", route.name, idx, "running",
-                                     "恢复核对：队伍已离开原地")
+            _settle_team_only("accepted", "running", "恢复核对：队伍已离开原地")
         elif origin_point and obs.state in ("outside", "recruiting") and obs.location == origin_point and obs.wounded is False:
-            if time.time() - progress.get("updated", 0) >= self.profile.retry_seconds:
-                self.journal.settle_pave(intent, "rejected", route.name, idx, "idle",
-                                         "冷却后仍在出发点，判定未出发")
+            if time.time() - updated_at >= self.profile.retry_seconds:
+                _settle_team_only("rejected", "idle", "冷却后仍在出发点，判定未出发")
                 game.log(f"{policy.display} 铺路订单冷却后核对为未出发，下一轮重试", "INFO")
         elif (_can_dispatch(obs) and obs.wounded is False
               and obs.strength is not None
-              and time.time() - progress.get("updated", 0) >= self.profile.retry_seconds):
+              and time.time() - updated_at >= self.profile.retry_seconds):
             # 可能整段行军/击退发生在停机期间。先解除未知提交，下一轮从现场重新派当前段。
-            self.journal.settle_pave(intent, "accepted", route.name, idx, "recovering",
-                                     "现场已停下，提交周期结束；下一轮恢复当前段")
+            _settle_team_only("accepted", "recovering", "现场已停下，提交周期结束；下一轮恢复当前段")
         elif obs.state == "home" and obs.strength is not None:
             # 已经回到主城说明这一段没有在走：自动放行，下一轮核对路线后重试，不长期锁队。
-            if time.time() - progress.get("updated", 0) >= min(self.profile.retry_seconds, 60):
-                self.journal.settle_pave(intent, "rejected", route.name, idx, "idle",
-                                         "现场确认队伍在主城，判定未出发")
+            if time.time() - updated_at >= min(self.profile.retry_seconds, 60):
+                _settle_team_only("rejected", "idle", "现场确认队伍在主城，判定未出发")
                 game.log(f"{policy.display} 铺路订单核对为未出发，下一轮重试", "INFO")
         # 其余情况保持待核对，不自动重发。
 
-    def settle_changed_route_pending(self, game, policy, route, progress):
+    def settle_changed_route_pending(self, game, policies, route, progress):
         """路线被改过时，按现场结清旧铺路订单；返回是否可以把进度重置到新路线。
 
-        原逻辑“有未确认命令就保持暂停”在路线被改后永远等不到核对（进度还是旧
-        指纹、旧段号），队伍会被这条路线一直占住。这里只结清铺路订单；其他类型
-        的未结清命令仍交给通用核对，读不清现场就继续暂停，不猜、不重发。
+        支持单支或共用同一路线的多支队伍；若旧订单属于非本路线当前参与队，交无主订单核对。
         """
-        pending = [(row[0], row[1]) for row in self.journal.pending(policy.key)]
-        if any(kind != "pave" for _ident, kind in pending):
-            return False
-        seen = {ident for ident, _kind in pending}
+        policy_list = list(policies) if isinstance(policies, (list, tuple)) else [policies]
+        by_key = {p.key: p for p in policy_list}
+        per_team_pending = {}
+        for pol in policy_list:
+            pending = [(row[0], row[1]) for row in self.journal.pending(pol.key)]
+            if any(kind != "pave" for _ident, kind in pending):
+                return False
+            if pending:
+                per_team_pending[pol.key] = [ident for ident, _kind in pending]
         old_intent = progress.get("intent")
-        if old_intent and old_intent not in seen:
+        if old_intent:
             row = self.journal.db.execute(
                 "SELECT team,status FROM intents WHERE scope=? AND id=?",
                 (self.journal.scope, old_intent)).fetchone()
             if row and row[1] in ("prepared", "uncertain"):
-                if row[0] != policy.key:
-                    # 旧订单属于别的队伍：交给无主订单核对，绝不用本队现场替它结清。
+                owner_key = row[0]
+                if owner_key not in by_key:
+                    # 旧订单属于别的队伍：交给无主订单核对，绝不用本路线当前队伍的现场替它结清。
                     return False
-                pending.append((old_intent, "pave"))
-        if not pending:
+                per_team_pending.setdefault(owner_key, [])
+                if old_intent not in per_team_pending[owner_key]:
+                    per_team_pending[owner_key].append(old_intent)
+        if not per_team_pending:
             return True
-        try:
-            obs = self.observe_team(game, policy)
-        except TeamAbsent:
-            obs = None
-        if obs is None or obs.state in ("", "unknown"):
+        for team_key, idents in per_team_pending.items():
+            pol = by_key[team_key]
+            try:
+                obs = self.observe_team(game, pol)
+            except TeamAbsent:
+                obs = None
+            if obs is None or obs.state in ("", "unknown"):
+                return False
+            if obs.state == "home" and obs.strength is not None and obs.wounded is False:
+                status = "rejected"
+                note = "路线已修改，现场确认队伍在主城，旧订单判定未出发"
+            elif obs.state == "home":
+                return False  # 主城读数不完整：不足以判定未出发，保持暂停等下一轮
+            else:
+                status = "accepted"
+                note = "路线已修改，现场确认队伍已离开主城，旧订单按已出发结清"
+            for ident in idents:
+                self.journal.settle_orphan_pave(ident, status, note)
+            if (self.journal.phase(pol.key) == "pave"
+                    and pol.key not in self.pave_team_keys()):
+                self.journal.set_phase(pol.key, "")
+            game.log(f"{pol.display} 路线 {route.name} 已修改：{note}", "WARN")
+        return True
+
+    def _pave_home_coord(self):
+        return (self.profile.main_city.x, self.profile.main_city.y) if self.profile.main_city else None
+
+    @staticmethod
+    def _pave_rally_coord(route):
+        return (route.rally_point.x, route.rally_point.y) if route.rally_point is not None else None
+
+    def _pave_at_home(self, obs):
+        if obs.state == "home":
+            return True
+        home = self._pave_home_coord()
+        return bool(home and obs.location == home)
+
+    def _pave_at_rally(self, obs, route):
+        rally = self._pave_rally_coord(route)
+        return bool(rally and obs.location == rally)
+
+    def _pave_at_base(self, obs, route):
+        """队伍是否位于主城或本路线调动点（用于区分“占领中 busy”与“主城/营帐征兵 busy”）。"""
+        return self._pave_at_home(obs) or self._pave_at_rally(obs, route)
+
+    def _pave_needs_rally(self, obs, route):
+        """配置了调动点时，队伍在主城或其他建筑中需先调动到调动点；
+        已在调动点或在城外铺路地块停留（stationary）则直接继续铺路。"""
+        rally = self._pave_rally_coord(route)
+        if rally is None:
             return False
-        if obs.state == "home" and obs.strength is not None and obs.wounded is False:
-            status = "rejected"
-            note = "路线已修改，现场确认队伍在主城，旧订单判定未出发"
-        elif obs.state == "home":
-            return False  # 主城读数不完整：不足以判定未出发，保持暂停等下一轮
+        if obs.location == rally:
+            return False
+        if self._pave_at_home(obs):
+            return True
+        return marker_of(obs) in ("transfer_stay", "siege_transfer_stay")
+
+    def _pave_can_act(self, obs, route):
+        if obs.wounded is not False:
+            return False
+        if _can_dispatch(obs):
+            return True
+        # 主城自动补兵或调动点营帐内自然征兵都会显示 busy；确认在主城/调动点后可直接接管，
+        # 不干等自然征兵（提交前仍由出征页卡片核对严拦“占领”状态）。
+        return marker_of(obs) == "busy" and self._pave_at_base(obs, route)
+
+    @staticmethod
+    def _pave_low_strength(policy, obs):
+        if obs.strength is None:
+            return False, None
+        if not obs.maximum and policy.min_mode != "absolute":
+            return False, None
+        floor = policy.threshold(obs.maximum or 0)
+        return obs.strength < floor, floor
+
+    def _pave_finish(self, game, route, policy, idx, reason):
+        """单队铺路停止：留在调动点/原地（不回主城），不影响同路线其他共用队与其余模块。"""
+        self.pave_finished_teams.add((route.name, policy.key))
+        self.pave_finished_reasons[f"{route.name}:{policy.key}"] = reason
+        present_route_teams = [t for t in pave_route_teams(self.profile, route) if self.team_present(t.key)]
+        if not present_route_teams or all((route.name, t.key) in self.pave_finished_teams for t in present_route_teams):
+            self.pave_finished.add(route.name)
+            self.pave_finished_reasons[route.name] = reason
+            self._clear_pave_route_retries(route.name)
         else:
-            status = "accepted"
-            note = "路线已修改，现场确认队伍已离开主城，旧订单按已出发结清"
-        for ident, _kind in pending:
-            self.journal.settle_orphan_pave(ident, status, note)
-        if (self.journal.phase(policy.key) == "pave"
-                and policy.key not in self.pave_team_keys()):
-            self.journal.set_phase(policy.key, "")
-        game.log(f"{policy.display} 路线 {route.name} 已修改：{note}", "WARN")
+            self.retry_at.pop(f"pave:{route.name}:{policy.key}", None)
+        self.pave_strength.pop(policy.key, None)
+        game.log(f"{policy.display} 铺路任务停止（留在原地，不回主城）：{reason}", "WARN")
+        self.publish("decision", {"team": policy.key, "action": "stop", "reason": reason})
+        self.publish("pave", self.pave_event(route, policy.key, idx, "stopped"))
+        remaining = []
+        for other in self.profile.pave_routes:
+            if not other.points or other.name in self.pave_finished:
+                continue
+            other_prog = self.journal.pave_progress(other.name)
+            if other_prog["status"] == "done" or other_prog["idx"] >= len(other.points):
+                continue
+            for team in pave_route_teams(self.profile, other):
+                if not self.team_present(team.key):
+                    continue
+                if (other.name, team.key) in self.pave_finished_teams:
+                    continue
+                remaining.append(team.display)
+        if remaining:
+            self.publish("status", f"{policy.display} 铺路停止；继续 {'、'.join(remaining)}")
+        else:
+            self.publish("status", "铺路模块已结束，其他任务继续 · 所有铺路队已完成或兵力不足停止")
+            game.log("所有铺路队伍已完成或因兵力不足停止（留在调动点/原地）；铺路模块已结束，其他任务继续", "WARN")
+
+    def _pave_transfer_to_rally(self, game, route, policy, obs, idx):
+        """铺路队启动或击退回城后，先调动至配置的调动点，到达后再继续当前未完成段。"""
+        rally = route.rally_point
+        if rally is None:
+            return False
+        if self.order_limit_reached():
+            return False
+        if not game.account_checked:
+            try:
+                if not game.verify_account():
+                    game.log("账号与主城未核对通过，铺路调动暂停", "WARN")
+                    return False
+            except GameError as exc:
+                game.log(f"铺路调动前账号核对失败：{exc}", "WARN")
+                return False
+        # 关掉一键补兵时直接按当前兵力校验下限；主城不会自动给队伍补兵，提醒使用者调低下限后停止本队。
+        low, floor = self._pave_low_strength(policy, obs)
+        if not policy.refill_enabled and low:
+            where = "主城" if self._pave_at_home(obs) else "当前位置"
+            extra = "主城不会自动给队伍补兵，请调低出击下限、开启一键补兵或手动补兵" if where == "主城" else "请调低出击下限或开启一键补兵"
+            self._pave_finish(
+                game, route, policy, idx,
+                f"{where}兵力 {obs.strength}/{obs.maximum or '?'} 低于出击下限 {floor}（{extra}）")
+            return False
+        try:
+            game.dispatch(policy, obs, rally, "pave_transfer")
+        except LineRefillUnavailable as exc:
+            where = "主城" if self._pave_at_home(obs) else "当前位置"
+            hint = "请调低出击下限或补充兵力后重试" if where == "主城" else "留在当前位置等待处理"
+            game.ensure_sandbox()
+            self._pave_finish(game, route, policy, idx, f"{where}调动前补兵不足：{exc}（{hint}）")
+            return False
+        except DispatchUnconfirmed as exc:
+            self.retry_at[f"pave:{route.name}:{policy.key}"] = time.time() + self.unconfirmed_delay(policy.key)
+            game.log(f"{policy.display} 铺路调动到 {point_label(rally)} 未确认：{exc}", "INFO")
+            game.ensure_sandbox()
+            return False
+        except NetworkRecovered:
+            raise
+        except GameError as exc:
+            self.retry_at[f"pave:{route.name}:{policy.key}"] = time.time() + self.profile.retry_seconds
+            game.log(f"{policy.display} 铺路调动到 {point_label(rally)} 未完成：{exc}", "WARN")
+            game.ensure_sandbox()
+            return False
+        self.retry_at.pop(f"pave:{route.name}:{policy.key}", None)
+        self.pave_strength.pop(policy.key, None)
+        self.pave_busy_checked.pop(policy.key, None)
+        game.log(f"{policy.display} 铺路：已调动至调动点 {point_label(rally)}，到达后继续第 {idx+1} 段", "INFO")
+        self.publish("decision", {"team": policy.key, "action": "transfer",
+                                  "reason": f"铺路：调动至调动点 {point_label(rally)}，到达后继续第 {idx+1} 段"})
         return True
 
     def process_pave(self, game):
-        """游标可连续跳过无攻占点；每轮每条路线最多成功派出一段。
+        """游标可连续跳过无攻占点；支持多支队伍共用同一条铺路路线前仆后继往前推进。
 
         用户 2026-11-15：粮食恢复不约束铺路，低粮也照常核对并推进路线。
+        用户 2026-12-10：放宽单路线单队限制，所有共用该路线的队伍共享进度游标，
+        前仆后继攻占当前未完成段（允许重复占领接力）；单队战损或补兵停手不影响其余队伍。
         """
         if self.command != "run" or self.dry_run:
             return
-        # 只执行被某支队伍选中的路线；未分配的路线只是草稿，不参与执行。
-        routes = [r for r in self.profile.pave_routes if r.team and r.points]
-        if not routes:
+        route_entries = []
+        for route in self.profile.pave_routes:
+            if not route.points:
+                continue
+            teams = pave_route_teams(self.profile, route)
+            if teams:
+                route_entries.append((route, teams))
+        if not route_entries:
             return
         game.reserved_teams = self.pave_team_keys()
-        # 2026-11-23：铺路进行中先一帧原地读右侧角标（~0.23s）；明确在行军/战斗/占领/撤退/重伤时
-        # 原地等待，不再每 15 秒飞镜头点头像，也不把其他拉线/武勋队的镜头拉跑。
         hud = {}
         reader = getattr(game, "read_all_marker_states", None)
         if callable(reader):
+            route_groups = tuple(sorted({t.group for _r, teams in route_entries for t in teams}))
             try:
-                hud = reader() or {}
+                hud = reader(groups=route_groups) or {}
+            except TypeError:
+                try:
+                    hud = reader() or {}
+                except GameError:
+                    hud = {}
             except GameError:
                 hud = {}
-        for route in routes:
+        self._publish_hud_markers(game, hud)
+        for route, teams in route_entries:
             self.control.checkpoint()
-            policy = next((t for t in self.profile.teams if t.key == route.team), None)
-            if policy is None or policy.group != "main":
-                continue
-            if not self.team_present(policy.key):
-                self.log_once(f"pave-absent:{route.name}",
-                              f"铺路路线 {route.name} 所属的 {policy.display} 尚未拥有，暂不推进", every=3600)
+            present_teams = []
+            for pol in teams:
+                if not self.team_present(pol.key):
+                    self.log_once(f"pave-absent:{route.name}:{pol.key}",
+                                  f"铺路路线 {route.name} 所属的 {pol.display} 尚未拥有，暂不推进", every=3600)
+                    continue
+                present_teams.append(pol)
+            if not present_teams:
                 continue
             progress = self.journal.pave_progress(route.name)
             fingerprint = self.pave_fingerprint(route)
             if progress["fingerprint"] and progress["fingerprint"] != fingerprint:
-                # 用户 2026-11-20：路线改过且旧订单没结果时不能永久“保持暂停”，
-                # 先按现场把旧订单结清（读不清就继续暂停），再重置到新路线。
-                if not self.settle_changed_route_pending(game, policy, route, progress):
-                    game.log(f"铺路路线 {route.name} 已修改，但该队有未确认命令；保持暂停", "WARN")
+                if not self.settle_changed_route_pending(game, present_teams, route, progress):
+                    game.log(f"铺路路线 {route.name} 已修改，但存在未确认命令；保持暂停", "WARN")
                     continue
+                self.pave_finished.discard(route.name)
+                self.pave_finished_reasons.pop(route.name, None)
+                self.pave_finished_teams = {k for k in self.pave_finished_teams if k[0] != route.name}
+                self._clear_pave_route_retries(route.name)
                 self.journal.set_pave(route.name, 0, "idle", "路线已修改，进度重置",
                                       fingerprint=fingerprint, origin="", intent="")
                 progress = self.journal.pave_progress(route.name)
                 game.log(f"铺路路线 {route.name} 已修改，进度重置")
+            if route.name in self.pave_finished:
+                continue
             if progress["status"] == "blocked":
                 self.journal.set_pave(route.name, progress["idx"], "recovering", "恢复当前段")
                 progress = self.journal.pave_progress(route.name)
             if progress["status"] in ("blocked", "done") or progress["idx"] >= len(route.points):
                 continue
-            obs = None
-            if progress["status"] == "dispatching" and progress["intent"]:
-                obs = self._recover_pave(game, policy, route, progress)
-                if obs is None:
+            shared_route = len(present_teams) > 1
+            for policy in present_teams:
+                self.control.checkpoint()
+                if route.name in self.pave_finished or (route.name, policy.key) in self.pave_finished_teams:
                     continue
                 progress = self.journal.pave_progress(route.name)
-                if progress["status"] == "done" or progress["idx"] >= len(route.points):
-                    continue
-            if time.time() < self.retry_at.get(f"pave:{route.name}", 0):
-                continue
-            self.journal.set_phase(policy.key, "pave")
-            if obs is None:
-                marker_hit = hud.get(policy.slot) if progress["status"] in ("running", "recovering") else None
-                mstate = marker_hit.get("state") if marker_hit else None
-                if mstate in ("march", "transfer", "siege_transfer", "fighting",
-                              "queued_battle", "busy", "retreat", "wounded"):
-                    obs = Observation(
-                        policy.key,
-                        state=LEGACY_STATE.get(mstate, "unknown"),
-                        wounded=True if mstate == "wounded" else None,
-                        note="铺路整帧快照",
-                        marker_state=mstate,
-                        marker_label=marker_hit.get("label", ""),
-                        marker_confidence=marker_hit.get("confidence"),
-                        marker_at=time.time(),
+                if progress["status"] in ("blocked", "done") or progress["idx"] >= len(route.points):
+                    break
+                obs = None
+                pending_all = self.journal.pending(policy.key)
+                pending_pave = [row for row in pending_all if row[1] == "pave"]
+                if pending_pave:
+                    obs = self._recover_pave(
+                        game, policy, route, progress,
+                        team_intent=pending_pave[0][0], team_created=pending_pave[0][4],
                     )
-                    self.publish("observation", obs.__dict__)
-                else:
-                    obs = self.observe_pave_team(
-                        game, policy, full=progress["status"] not in ("running", "recovering"))
-            if obs is None:
-                continue
-            if obs.state == "wounded" or obs.wounded is True:
-                self.journal.set_pave(route.name, progress["idx"], "recovering", "重伤中，等待现场确认恢复")
-                self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路：等待重伤恢复"})
-                continue
-            idx = progress["idx"]
-            marker = marker_of(obs)
-            if marker in ("queued_battle", "fighting", "retreat"):
-                # 攻占后的守军战斗属于在途现场；撤退则等队伍恢复后再核对。
-                name = {"queued_battle": "排队进入战斗", "fighting": "战斗中", "retreat": "撤退中"}[marker]
-                if marker == "retreat":
-                    game.log(f"{policy.display} 铺路：角标显示{name}，暂停推进下一段，等现场恢复", "WARN")
-                else:
-                    self.log_once(f"pave-fight:{route.name}",
-                                  f"{policy.display} 铺路：与守军战斗中，正常等待结束后继续下一段",
-                                  every=600)
-                self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
-                continue
-            if progress["status"] in ("running", "recovering"):
-                target = tuple(route.points[idx][:2])
-                if not pave_at_point(obs, target) and _can_dispatch(obs) and obs.wounded is False:
-                    # 快照可能刚错过到点或漏读坐标；结论只以完整重读为准。
+                    if obs is None:
+                        continue
+                    progress = self.journal.pave_progress(route.name)
+                    if progress["status"] == "done" or progress["idx"] >= len(route.points):
+                        break
+                    if any(row[1] == "pave" for row in self.journal.pending(policy.key)):
+                        continue
+                elif progress["status"] == "dispatching" and progress["intent"] and not shared_route:
+                    obs = self._recover_pave(game, policy, route, progress)
+                    if obs is None:
+                        continue
+                    progress = self.journal.pave_progress(route.name)
+                    if progress["status"] == "done" or progress["idx"] >= len(route.points):
+                        break
+                # 若存在非 pave 的未结清命令（如调动到调动点 pave_transfer），先按真实现场结清。
+                pending_other = [row for row in self.journal.pending(policy.key) if row[1] != "pave"]
+                if pending_other:
+                    obs = self.observe_team(game, policy)
+                    if obs is None or self.journal.pending(policy.key):
+                        continue
+                    if obs.strength is not None:
+                        self.pave_strength[policy.key] = (obs.strength, obs.maximum, obs.wounded)
+                now_ts = time.time()
+                if (now_ts < self.retry_at.get(f"pave:{route.name}", 0)
+                        or now_ts < self.retry_at.get(f"pave:{route.name}:{policy.key}", 0)):
+                    continue
+                self.journal.set_phase(policy.key, "pave")
+                marker_hit = self._hud_marker(hud, policy)
+                mstate = marker_hit.get("state") if marker_hit else None
+                prior_marker = self.pave_last_marker.get(policy.key)
+                if mstate not in (None, "unknown"):
+                    self.pave_last_marker[policy.key] = mstate
+                if obs is None:
+                    if progress["status"] in ("running", "recovering") and mstate in (
+                            "march", "transfer", "siege_transfer", "fighting",
+                            "queued_battle", "retreat", "wounded"):
+                        obs = Observation(
+                            policy.key,
+                            state=LEGACY_STATE.get(mstate, "unknown"),
+                            wounded=True if mstate == "wounded" else None,
+                            note="铺路整帧快照",
+                            marker_state=mstate,
+                            marker_label=marker_hit.get("label", ""),
+                            marker_confidence=marker_hit.get("confidence"),
+                            marker_at=time.time(),
+                        )
+                        self.publish("observation", obs.__dict__)
+                    elif progress["status"] not in ("running", "recovering") and mstate in (
+                            "march", "transfer", "siege_transfer", "fighting",
+                            "queued_battle", "retreat", "wounded"):
+                        obs = Observation(
+                            policy.key,
+                            state=LEGACY_STATE.get(mstate, "unknown"),
+                            wounded=True if mstate == "wounded" else None,
+                            note="铺路整帧快照",
+                            marker_state=mstate,
+                            marker_label=marker_hit.get("label", ""),
+                            marker_confidence=marker_hit.get("confidence"),
+                            marker_at=time.time(),
+                        )
+                        self.publish("observation", obs.__dict__)
+                    elif progress["status"] in ("running", "recovering") and mstate == "busy":
+                        need_probe = (prior_marker not in ("march", "fighting", "queued_battle", "busy")
+                                      or time.time() - self.pave_busy_checked.get(policy.key, 0) >= 60)
+                        if need_probe:
+                            obs = self.observe_pave_team(game, policy, full=False)
+                            self.pave_busy_checked[policy.key] = time.time()
+                        else:
+                            obs = Observation(
+                                policy.key,
+                                state=LEGACY_STATE.get(mstate, "unknown"),
+                                wounded=None,
+                                note="铺路整帧快照",
+                                marker_state=mstate,
+                                marker_label=marker_hit.get("label", ""),
+                                marker_confidence=marker_hit.get("confidence"),
+                                marker_at=time.time(),
+                            )
+                            self.publish("observation", obs.__dict__)
+                    else:
+                        obs = self.observe_pave_team(
+                            game, policy, full=progress["status"] not in ("running", "recovering"))
+                if obs is None:
+                    continue
+                if obs.state == "wounded" or obs.wounded is True:
+                    if not shared_route:
+                        self.journal.set_pave(route.name, progress["idx"], "recovering", "重伤中，等待现场确认恢复")
+                    self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路：等待重伤恢复"})
+                    continue
+                idx = progress["idx"]
+                marker = marker_of(obs)
+                if marker not in (None, "unknown"):
+                    self.pave_last_marker[policy.key] = marker
+                if marker in ("queued_battle", "fighting", "retreat"):
+                    name = {"queued_battle": "排队进入战斗", "fighting": "战斗中", "retreat": "撤退中"}[marker]
+                    if marker == "retreat":
+                        game.log(f"{policy.display} 铺路：角标显示{name}，暂停推进下一段，等现场恢复", "WARN")
+                    else:
+                        self.log_once(f"pave-fight:{route.name}:{policy.key}",
+                                      f"{policy.display} 铺路：与守军战斗中，正常等待结束后继续下一段",
+                                      every=600)
+                    self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
+                    continue
+                if marker == "busy" and self._pave_at_base(obs, route) and (
+                        obs.note == "铺路快照" or obs.wounded is None):
                     obs = self.observe_team(game, policy)
                     if obs is None:
                         continue
-                if pave_at_point(obs, target):
-                    idx, status = self._advance_pave(route, policy, idx, fingerprint)
-                    game.log(f"{policy.display} 已铺到 ({target[0]},{target[1]})"
-                             + ("，路线完成" if status == "done" else "，继续下一段"))
-                    if status == "done":
+                    if obs.strength is not None:
+                        self.pave_strength[policy.key] = (obs.strength, obs.maximum, obs.wounded)
+                    if obs.state == "wounded" or obs.wounded is True:
+                        if not shared_route:
+                            self.journal.set_pave(route.name, idx, "recovering", "重伤中，等待现场确认恢复")
+                        self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路：等待重伤恢复"})
                         continue
-                    progress = self.journal.pave_progress(route.name)
-                elif _can_dispatch(obs) and obs.wounded is False:
-                    if obs.location is None:
-                        self.log_once(f"pave-location:{route.name}",
-                                      f"{policy.display} 已停下但坐标连续未读出，暂停恢复本段，避免向旧目标重复派兵",
-                                      every=600)
-                        self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
+                    marker = marker_of(obs)
+                if progress["status"] in ("running", "recovering"):
+                    target = tuple(route.points[idx][:2])
+                    if not pave_at_point(obs, target) and self._pave_can_act(obs, route):
+                        obs = self.observe_team(game, policy)
+                        if obs is None:
+                            continue
+                        if obs.strength is not None:
+                            self.pave_strength[policy.key] = (obs.strength, obs.maximum, obs.wounded)
+                        if obs.state == "wounded" or obs.wounded is True:
+                            if not shared_route:
+                                self.journal.set_pave(route.name, idx, "recovering", "重伤中，等待现场确认恢复")
+                            self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路：等待重伤恢复"})
+                            continue
+                    if pave_at_point(obs, target):
+                        idx, status = self._advance_pave(route, policy, idx, fingerprint)
+                        game.log(f"{policy.display} 已铺到 ({target[0]},{target[1]})"
+                                 + ("，路线完成" if status == "done" else "，继续下一段"))
+                        if status == "done":
+                            break
+                        progress = self.journal.pave_progress(route.name)
+                    elif self._pave_can_act(obs, route):
+                        if obs.location is None:
+                            self.log_once(f"pave-location:{route.name}:{policy.key}",
+                                          f"{policy.display} 已停下但坐标连续未读出，暂停恢复本段，避免向旧目标重复派兵",
+                                          every=600)
+                            self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
+                            continue
+                        if not shared_route:
+                            self.journal.set_pave(route.name, idx, "idle", "队伍已停下，恢复当前未完成段", fingerprint=fingerprint)
+                            progress = self.journal.pave_progress(route.name)
+                    else:
+                        self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路仍在进行或状态待确认；按现场等待"})
                         continue
-                    self.journal.set_pave(route.name, idx, "idle", "队伍已停下，恢复当前未完成段", fingerprint=fingerprint)
-                    progress = self.journal.pave_progress(route.name)
-                else:
-                    self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路仍在进行或状态待确认；按现场等待"})
-                    continue
 
-            # idx 始终指向下一个未处理点。可连续跳过，但每轮最多成功派出一段。
-            while True:
-                if self.journal.pending(policy.key):
-                    break
-                if not _can_dispatch(obs):
-                    self.log_once(f"pave-undispatchable:{route.name}",
-                                  f"{policy.display} 本段未派出：现场状态 {obs.marker_label or obs.state or '未知'}"
-                                  f"（{obs.note or '没有可派证据'}），按现场等待", every=600)
+                if obs.note == "铺路快照" and self._pave_at_base(obs, route) and self._pave_can_act(obs, route):
+                    obs = self.observe_team(game, policy)
+                    if obs is None:
+                        continue
+                    if obs.strength is not None:
+                        self.pave_strength[policy.key] = (obs.strength, obs.maximum, obs.wounded)
+                    if obs.state == "wounded" or obs.wounded is True:
+                        if not shared_route:
+                            self.journal.set_pave(route.name, idx, "recovering", "重伤中，等待现场确认恢复")
+                        self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路：等待重伤恢复"})
+                        continue
+
+                if self.guard_refill_wait(game, policy, obs):
                     self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
-                    break
-                if obs.wounded is not False or obs.strength is None or obs.strength <= 0:
-                    break
-                point = route.points[idx]
-                target = (int(point[0]), int(point[1]))
-                if self.order_limit_reached():
-                    return
-                if not game.account_checked:
-                    try:
-                        if not game.verify_account():
-                            game.log("账号与主城未核对通过，铺路暂停", "WARN")
-                            return
-                    except GameError as exc:
-                        game.log(f"铺路前账号核对失败：{exc}", "WARN")
-                        return
-                origin = f"{obs.location[0]},{obs.location[1]}" if obs.location else ""
-                ident = self.journal.begin_pave(policy.key, route.name, idx, f"攻占 {target}",
-                                                origin, fingerprint)
-                try:
-                    game.pave_dispatch(policy, obs, target, ident)
-                except Stopped:
-                    # 用户在派兵过程中停止：订单已经落盘（prepared），但没有任何模块会
-                    # 再核对 prepared 的铺路订单。留成“结果未知”交给下一轮优先现场核对；
-                    # 路线随后被取消时由 settle_orphan_pave_orders 结清（2026-11-20 实机）。
-                    self.journal.mark_pave_unknown(ident, route.name, idx,
-                                                   "停止时命令已落盘，结果未知")
-                    raise
-                except PaveUnknown as exc:
-                    self.journal.mark_pave_unknown(ident, route.name, idx, str(exc))
-                    self.retry_at[f"pave:{route.name}"] = time.time() + self.profile.retry_seconds
-                    game.ensure_sandbox()
-                    break
-                except PavePointUnavailable as exc:
-                    idx, status = self._advance_pave(
-                        route, policy, idx, fingerprint, f"目标没有攻占指令，跳过该点：{exc}", ident)
-                    game.log(f"{policy.display} 铺路第 {idx} 段 {target} 没有攻占指令"
-                             "（可能已被别人铺到），按规则跳过并继续下一点", "INFO")
-                    self.retry_at.pop(f"pave:{route.name}", None)
-                    try:
-                        game.ensure_sandbox()
-                    except GameError:
-                        pass
-                    if status == "done":
-                        break
-                    progress = self.journal.pave_progress(route.name)
                     continue
-                except ObservationExpired:
-                    self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", "读数过期，未提交")
+                # idx 始终指向下一个未处理点。可连续跳过，每轮每支可用队最多成功派出一段。
+                while True:
+                    if self.journal.pending(policy.key):
+                        break
+                    if not self._pave_can_act(obs, route):
+                        self.log_once(f"pave-undispatchable:{route.name}:{policy.key}",
+                                      f"{policy.display} 本段未派出：现场状态 {obs.marker_label or obs.state or '未知'}"
+                                      f"（{obs.note or '没有可派证据'}），按现场等待", every=600)
+                        self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
+                        break
+                    if obs.wounded is not False or obs.strength is None or obs.strength <= 0:
+                        break
+                    if self._pave_needs_rally(obs, route):
+                        self._pave_transfer_to_rally(game, route, policy, obs, idx)
+                        break
+                    at_base = self._pave_at_base(obs, route)
+                    low, floor = self._pave_low_strength(policy, obs)
+                    if at_base and not policy.refill_enabled and low:
+                        where = "主城" if self._pave_at_home(obs) else "调动点"
+                        extra = ("主城不会自动给队伍补兵，请调低出击下限、开启一键补兵或手动补兵"
+                                 if where == "主城" else "请调低出击下限或开启一键补兵")
+                        self._pave_finish(
+                            game, route, policy, idx,
+                            f"{where}兵力 {obs.strength}/{obs.maximum or '?'} 低于出击下限 {floor}（{extra}）")
+                        break
+                    point = route.points[idx]
+                    target = (int(point[0]), int(point[1]))
+                    if self.order_limit_reached():
+                        return
+                    if not game.account_checked:
+                        try:
+                            if not game.verify_account():
+                                game.log("账号与主城未核对通过，铺路暂停", "WARN")
+                                return
+                        except GameError as exc:
+                            game.log(f"铺路前账号核对失败：{exc}", "WARN")
+                            return
+                    origin = f"{obs.location[0]},{obs.location[1]}" if obs.location else ""
+                    ident = self.journal.begin_pave(policy.key, route.name, idx, f"攻占 {target}",
+                                                    origin, fingerprint)
+                    try:
+                        if at_base:
+                            game.pave_dispatch(policy, obs, target, ident)
+                        else:
+                            try:
+                                game.pave_dispatch(policy, obs, target, ident, check_strength=False)
+                            except TypeError:
+                                game.pave_dispatch(policy, obs, target, ident)
+                    except Stopped:
+                        self.journal.mark_pave_unknown(ident, route.name, idx,
+                                                       "停止时命令已落盘，结果未知")
+                        raise
+                    except LineRefillUnavailable as exc:
+                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", f"补兵不足停止：{exc}")
+                        game.ensure_sandbox()
+                        where = "主城" if self._pave_at_home(obs) else "调动点" if self._pave_at_rally(obs, route) else "当前位置"
+                        hint = "请调低出击下限或补充兵力后重试" if where == "主城" else "队伍已留在调动点/原地"
+                        self._pave_finish(game, route, policy, idx, f"{where}无法补足兵力：{exc}（{hint}）")
+                        break
+                    except PaveUnknown as exc:
+                        self.journal.mark_pave_unknown(ident, route.name, idx, str(exc))
+                        self.retry_at[f"pave:{route.name}:{policy.key}"] = time.time() + self.profile.retry_seconds
+                        game.ensure_sandbox()
+                        break
+                    except PavePointUnavailable as exc:
+                        idx, status = self._advance_pave(
+                            route, policy, idx, fingerprint, f"目标没有攻占指令，跳过该点：{exc}", ident)
+                        game.log(f"{policy.display} 铺路第 {idx} 段 {target} 没有攻占指令"
+                                 "（已被我方/友军占领），按规则判定已完成并继续下一点", "INFO")
+                        try:
+                            game.ensure_sandbox()
+                        except GameError:
+                            pass
+                        if status == "done":
+                            break
+                        progress = self.journal.pave_progress(route.name)
+                        continue
+                    except ObservationExpired:
+                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", "读数过期，未提交")
+                        break
+                    except NetworkRecovered:
+                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", "网络重连，未提交")
+                        raise
+                    except TileTruce as exc:
+                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle",
+                                                 f"目标免战中（剩余 {exc.remaining}）")
+                        wait_sec = min(max(exc.seconds + 5, 30), 1800) if exc.seconds > 0 else self.profile.retry_seconds
+                        self.retry_at[f"pave:{route.name}"] = time.time() + wait_sec
+                        msg = f"目标 ({target[0]},{target[1]}) 当前处于免战期（剩余 {exc.remaining}），约 {wait_sec} 秒后自动重试"
+                        game.log(f"{policy.display} 铺路段 {idx+1} 暂缓：{msg}", "WARN")
+                        self.publish("decision", {"team": policy.key, "action": "wait", "reason": msg})
+                        self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
+                        game.ensure_sandbox()
+                        break
+                    except GameError as exc:
+                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", f"未提交：{exc}")
+                        game.log(f"{policy.display} 铺路段 {idx+1} 未派出：{exc}", "WARN")
+                        self.retry_at[f"pave:{route.name}:{policy.key}"] = time.time() + self.profile.retry_seconds
+                        game.ensure_sandbox()
+                        break
+                    self.journal.settle_pave(ident, "accepted", route.name, idx, "running",
+                                             f"({target[0]},{target[1]})")
+                    self.retry_at[policy.key] = time.time() + self.profile.retry_seconds
+                    self.pave_busy_checked.pop(policy.key, None)
+                    self.publish("decision", {"team": policy.key, "action": "pave",
+                                              "reason": f"铺路路线 {route.name} 第 {idx+1} 段 → ({target[0]},{target[1]})"})
                     break
-                except NetworkRecovered:
-                    self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", "网络重连，未提交")
-                    raise
-                except GameError as exc:
-                    self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", f"未提交：{exc}")
-                    game.log(f"{policy.display} 铺路段 {idx+1} 未派出：{exc}", "WARN")
-                    self.retry_at[f"pave:{route.name}"] = time.time() + self.profile.retry_seconds
-                    game.ensure_sandbox()
-                    break
-                self.journal.settle_pave(ident, "accepted", route.name, idx, "running",
-                                         f"({target[0]},{target[1]})")
-                self.retry_at[policy.key] = time.time() + self.profile.retry_seconds
-                self.publish("decision", {"team": policy.key, "action": "pave",
-                                          "reason": f"铺路路线 {route.name} 第 {idx+1} 段 → ({target[0]},{target[1]})"})
-                break
 
     def orphan_pave_orders(self):
-        """铺路模块再也不会核对到的铺路订单。
-
-        订单由 begin_pave 落盘（prepared/uncertain），只有 process_pave 结合路线进度
-        能结清。路线被删除、取消分配（team 空）、改给别队或改到亲卫槽位以后，
-        这条订单就没有任何模块会再看一眼；它留在 pending 里会让 process_line 和
-        team_decision 永久跳过整支队伍（2026-11-20 实机：铺路 1 取消后 main:1
-        每轮只读队、从不派兵）。这里只列出，不改现场。
-        """
+        """铺路模块再也不会核对到的铺路订单。"""
         if self.journal is None:
             return []
         rows = self.journal.db.execute(
@@ -1551,13 +2199,28 @@ class Worker(QThread):
             name = self.journal.route_of_intent(ident)
             route = routes.get(name) if name else None
             policy = teams.get(team)
-            if (route is not None and route.points and route.team == team
-                    and policy is not None and policy.group == "main"):
-                continue  # 路线仍归本队：交给 process_pave 按现场核对
+            if (route is not None and route.points
+                    and policy is not None and policy.group in ("main", "guard")
+                    and any(t.key == team for t in pave_route_teams(self.profile, route))):
+                continue  # 路线仍归本队（含多队共用）：交给 process_pave 按现场核对
             orphans.append({"id": ident, "team": team, "target": target,
                             "status": status, "created": created,
                             "route_name": name, "route": route})
         return orphans
+
+    def _discard_stale_pave_route_state(self, route_name: str | None) -> None:
+        if not route_name:
+            return
+        active_routes = {
+            r.name for r in self.profile.pave_routes
+            if r.points and pave_route_teams(self.profile, r)
+        }
+        if route_name not in active_routes:
+            self.pave_finished.discard(route_name)
+            self.pave_finished_teams = {k for k in self.pave_finished_teams if k[0] != route_name}
+            self.pave_finished_reasons.pop(route_name, None)
+            self._clear_pave_route_retries(route_name)
+            self.retry_reason.pop(f"pave:{route_name}", None)
 
     def settle_orphan_pave_orders(self, game):
         """按现场结清无主铺路订单，避免整支队伍被永久跳过。
@@ -1570,10 +2233,11 @@ class Worker(QThread):
             return
         for order in self.orphan_pave_orders():
             policy = next((t for t in self.profile.teams
-                           if t.key == order["team"] and t.group == "main"), None)
+                           if t.key == order["team"] and t.group in ("main", "guard")), None)
             if policy is None or not self.team_present(policy.key):
                 note = "队伍不在本次部队列表，残留铺路订单作废"
                 self.journal.settle_orphan_pave(order["id"], "rejected", note)
+                self._discard_stale_pave_route_state(order.get("route_name"))
                 game.log(f"{order['team']} 的残留铺路订单（{order['target']}）：{note}", "WARN")
                 continue
             try:
@@ -1600,14 +2264,11 @@ class Worker(QThread):
                 status = "accepted"
                 note = "路线已取消/未分配给本队；现场确认队伍已离开主城或以重伤返回，按已出发结清"
             self.journal.settle_orphan_pave(order["id"], status, note)
+            self._discard_stale_pave_route_state(order.get("route_name"))
             if (self.journal.phase(policy.key) == "pave"
                     and policy.key not in self.pave_team_keys()):
                 self.journal.set_phase(policy.key, "")
             game.log(f"{policy.display} 的残留铺路订单（{order['target']}）已结清：{note}；本队恢复原任务", "WARN")
-
-    def line_team_keys(self):
-        return {t.key for t in self.profile.teams
-                if t.role == "line" and t.group == "main" and self.team_present(t.key)}
 
     def observe_line_team(self, game, policy, force=False):
         """拉线读队：轻量快照（坐标/角标/重伤），需要时强制完整读一次兵力。
@@ -1708,13 +2369,35 @@ class Worker(QThread):
         hud = {}
         reader = getattr(game, "read_all_marker_states", None)
         if callable(reader):
+            groups = tuple(sorted({p.group for p in policies if p.group in ("main", "guard")}))
             try:
+                hud = reader(groups=groups) or {}
+            except TypeError:
                 hud = reader() or {}
             except GameError as exc:
                 game.log(f"拉线整帧角标读取失败：{exc}；退回逐队读取", "WARN")
+        self._publish_hud_markers(game, hud)
         batch = getattr(game, "team_reading_batch", None)
         if callable(batch):
-            with batch(policies):
+            now_line = time.time()
+            line_scan_policies = []
+            for p in policies:
+                if p.group not in ("main", "guard") or not self.team_present(p.key):
+                    continue
+                has_pend = bool(self.journal and any(r[1] != "pave" for r in self.journal.pending(p.key)))
+                if not has_pend and p.key in self.line_finished and now_line < self.line_recheck_at.get(p.key, 0):
+                    continue
+                if not has_pend and p.key not in self.line_finished and now_line < self.retry_at.get(f"line:{p.key}", 0):
+                    continue
+                m_hit = self._hud_marker(hud, p)
+                m_st = m_hit.get("state") if m_hit else None
+                if not has_pend and p.key not in self.line_finished and m_st not in (None, "unknown", "busy") and not can_dispatch(m_st):
+                    continue
+                line_scan_policies.append(p)
+            if line_scan_policies:
+                with batch(line_scan_policies):
+                    self._process_line_policies(game, policies, hud)
+            else:
                 self._process_line_policies(game, policies, hud)
         else:
             self._process_line_policies(game, policies, hud)
@@ -1722,7 +2405,7 @@ class Worker(QThread):
     def _process_line_policies(self, game, policies, hud):
         for policy in policies:
             self.control.checkpoint()
-            if policy.group != "main" or not self.team_present(policy.key):
+            if policy.group not in ("main", "guard") or not self.team_present(policy.key):
                 continue
             obs = None
             did_full_read = False
@@ -1789,11 +2472,13 @@ class Worker(QThread):
                     game.log(f"拉线前账号核对失败：{exc}", "WARN")
                     continue
             has_backup = self.line_backup_point(policy) is not None
-            marker = hud.get(policy.slot)
+            marker = self._hud_marker(hud, policy)
             marker_state = marker.get("state") if marker else None
             prior_marker = self.line_last_marker.get(policy.key)
             if marker_state not in (None, "unknown"):
                 self.line_last_marker[policy.key] = marker_state
+                if policy.group == "guard" and marker_state != "guard_recruiting":
+                    self.guard_refill_next.pop(policy.key, None)
             cached = self.line_snapshot.get(policy.key)
             known_max = cached[1] if cached else self.line_max_strength.get(policy.key)
             # 2026-11-23 系统优化：
@@ -1820,8 +2505,15 @@ class Worker(QThread):
             # 必须完整读一次，否则会把“回城已经补满”当成“仍低于出击下限”（2026-11-19 实机）。
             home_transition = (bool(marker) and marker_state in ("idle", "training")
                                and prior_marker not in (None, "idle", "training", "unknown"))
+            # 2026-12-09 实机修复：亲卫自然征兵结束切到可派态（如调动停留）时立刻完整重读兵力，
+            # 不继续沿用征兵初期的旧兵力缓存。
+            guard_recruit_done = (policy.group == "guard" and bool(marker)
+                                  and prior_marker == "guard_recruiting"
+                                  and marker_state not in (None, "unknown", "guard_recruiting")
+                                  and can_dispatch(marker_state))
             force_full = (False if (wait_only or outside_ready)
-                          else (bool(stale and need_strength) or force_home_check or home_transition))
+                          else (bool(stale and need_strength) or force_home_check
+                                or home_transition or guard_recruit_done))
             if obs is None and marker and marker_state != "unknown" and (wait_only or outside_ready or (cached and not force_full)):
                 obs = Observation(
                     policy.key,
@@ -1845,11 +2537,17 @@ class Worker(QThread):
             if obs is None:
                 self._line_idle(game, policy, "本轮读取未完成")
                 continue
-            if obs.strength is not None and obs.maximum is not None:
+            # 2026-12-09 实机修复：只有真正读队（did_full_read）才刷新 line_snapshot 时间戳，
+            # 禁止整帧快照把旧缓存兵力的时间戳每轮续命，导致 TTL 永远不过期。
+            if did_full_read and obs.strength is not None and obs.maximum is not None:
                 self.line_snapshot[policy.key] = (obs.strength, obs.maximum, time.time())
                 self.line_max_strength[policy.key] = obs.maximum
             elif obs.maximum is not None:
                 self.line_max_strength[policy.key] = obs.maximum
+            # 亲卫低兵力：建筑内等自动补兵，或先回建筑；绝不走进主队的
+            # “主城补满再调动/一键补兵”分支（亲卫没有一键补兵）。
+            if self.guard_refill_wait(game, policy, obs):
+                continue
             # 用户 2026-11-13：有补兵点的拉线队，只要在主城（含自然征兵）就先补到出击线，
             # 再调动到补兵点。
             # 主城只认角标（空闲/练兵；用户 2026-11-13：不搞坐标判据，角标才作数）。
@@ -1977,7 +2675,6 @@ class Worker(QThread):
                 self.line_snapshot.pop(policy.key, None)
                 game.log(f"{policy.display} 拉线任务结束前调动未提交，下轮重试：{exc}", "WARN")
                 return
-        self.line_backup.discard(policy.key)
         self.line_failures.pop(policy.key, None)
         self.line_snapshot.pop(policy.key, None)
         self.line_finished.add(policy.key)
@@ -1990,7 +2687,7 @@ class Worker(QThread):
         # 未拥有的拉线队（本赛季没有该槽位）不参与“还有谁没完成”的判定：
         # 配置 5 队实际 2 队时，实际两队都完成就允许结束，不能被不存在的槽位拖住。
         remaining = [p.display for p in self.profile.teams
-                     if p.role == "line" and p.group == "main"
+                     if p.role == "line" and p.group in ("main", "guard")
                      and self.team_present(p.key) and p.key not in self.line_finished]
         if remaining:
             self.publish("status", f"{policy.display} 拉线结束；继续 {'、'.join(remaining)}")
@@ -2000,58 +2697,10 @@ class Worker(QThread):
             game.log("所有拉线队伍都已发出调动令（补兵点）；拉线模块已结束，其他任务继续", "WARN")
         # 不停 worker：刷武勋、讨贼、铺路、日常等其他模块继续运行。
 
-    def _line_target_unselectable(self, game, policy, target, exc):
-        """目标格子连续点不中：有界退避，超过上限只结束该队拉线，绝不无限重试。
-
-        2026-11-19 实机：空地(740,683) 被太虚民港(741,683) 的建筑模型盖住，
-        go_to 每轮都选中港口并报坐标不符；旧代码每 180 秒重来一次，整晚空转。
-        用户同日确认改成港口(741,683)；这里保留兜底，换回被覆盖的坐标时不再死循环。
-        """
-        selected = getattr(exc, "selected", None)
-        state = self.line_failures.get(policy.key)
-        if state and state.get("target") == (target.x, target.y):
-            count = state.get("count", 0) + 1
-        else:
-            count = 1
-        self.line_failures[policy.key] = {"count": count, "target": (target.x, target.y),
-                                          "at": time.time()}
-        hint = f"点中的是 {selected}" if selected else "没有选中任何格子"
-        if count >= self.LINE_TARGET_MAX_FAILURES:
-            self.line_finished.add(policy.key)
-            self.line_finished_reasons[policy.key] = "target"
-            self.retry_at.pop(f"line:{policy.key}", None)
-            self.line_snapshot.pop(policy.key, None)
-            game.log(
-                f"{policy.display} 拉线：目标 {point_label(target)} 连续 {count} 次点不中"
-                f"（{hint}），判定该格被建筑/部队覆盖或坐标已失效；本队拉线结束。"
-                f"请到「目标与铺路 → 拉线目标」改成可选中坐标后再启动", "ERROR")
-            self.publish("decision", {"team": policy.key, "action": "finish",
-                                      "reason": f"拉线目标连续 {count} 次不可选中，结束本队"})
-            remaining = [p.display for p in self.profile.teams
-                         if p.role == "line" and p.group == "main"
-                         and self.team_present(p.key) and p.key not in self.line_finished]
-            if remaining:
-                self.publish("status", f"{policy.display} 拉线因目标不可选中结束；继续 {'、'.join(remaining)}")
-            else:
-                self.publish("status", "拉线模块已结束（目标不可选中），其他任务继续")
-            game.ensure_sandbox()
-            return
-        # 有界退避：第 1 次 2 分钟、第 2 次 4 分钟；第三次直接结束，不会无限循环。
-        backoff = min(self.profile.retry_seconds * (2 ** (count - 1)), 600)
-        self.retry_at[f"line:{policy.key}"] = time.time() + backoff
-        game.log(f"{policy.display} 拉线：目标 {point_label(target)} 点不中（{hint}；"
-                 f"{count}/{self.LINE_TARGET_MAX_FAILURES}），{int(backoff)} 秒后再试；"
-                 f"若连续失败请改用可选中坐标", "WARN")
-        self.publish("decision", {"team": policy.key, "action": "wait",
-                                  "reason": f"拉线目标点不中（{count}/{self.LINE_TARGET_MAX_FAILURES}），"
-                                            f"退避 {int(backoff)} 秒"})
-        game.ensure_sandbox()
-
     def _line_transfer_backup(self, game, policy, obs):
         """回城后按补兵点调动到营帐；到达营帐后再按状态继续拉。"""
         point = self.line_backup_point(policy)
         if point is None:
-            self.line_backup.discard(policy.key)
             self.log_once(f"line-backup:{policy.key}",
                           f"{policy.display} 已回主城，但没有启用的补兵点；留在主城继续", every=1800)
             return
@@ -2068,7 +2717,6 @@ class Worker(QThread):
             game.log(f"{policy.display} 拉线：回城后调动到 {point.name} 未完成：{exc}", "WARN")
             game.ensure_sandbox()
         else:
-            self.line_backup.discard(policy.key)
             self.retry_at.pop(f"line:{policy.key}", None)
             # 路上/到营帐后的兵力会变；作废旧缓存，到达后重新完整读一次。
             self.line_snapshot.pop(policy.key, None)
@@ -2100,8 +2748,9 @@ class Worker(QThread):
         except GameError as exc:
             game.log(f"{policy.display} 拉线回城未完成：{exc}", "WARN")
         else:
-            self.line_backup.add(policy.key)
             game.log(f"{policy.display} 拉线：补不动，已回主城；下一轮按补兵点调动到营帐", "INFO")
+
+    GUARD_RECRUIT_CHECK_INTERVAL = 600.0
 
     def unconfirmed_delay(self, key):
         """出征未确认后的冷却：只做短退避，绝不锁队。
@@ -2125,7 +2774,9 @@ class Worker(QThread):
         return False
 
     def bandits_enabled_today(self):
-        teams = [t for t in self.profile.teams if t.role == "bandits" and self.team_present(t.key)]
+        # 亲卫不能讨伐（游戏限制），不参与讨贼次数/调度判断。
+        teams = [t for t in self.profile.teams
+                 if t.role == "bandits" and t.group == "main" and self.team_present(t.key)]
         return bool(self.profile.dailies.get("bandits") and teams
                     and (self.profile.bandit_allow_assist or self.journal is None or not self.journal.bandits_exhausted()))
 
@@ -2173,22 +2824,29 @@ class Worker(QThread):
             if max_tasks and processed >= max_tasks:
                 break
         if self.command == "dailies" and daily.get("bandits") and any(
-                t.role == "bandits" and self.team_present(t.key) for t in self.profile.teams):
+                t.role == "bandits" and t.group == "main" and self.team_present(t.key)
+                for t in self.profile.teams):
             self.check_bandits(game)
         if daily.get("career"):
             self.publish("daily", {"task":"career","result":"职业技能的消耗与入口待校验，本版保留设置但不执行"})
 
     def check_bandits(self,game,allow_execute=True):
+        # 游戏规则：亲卫部队可执行行军/驻守/攻占/攻城/集结/扫荡/开发，
+        # 但不能执行讨伐（讨贼）等发展指令。配置成讨贼的亲卫不派兵，只提示一次。
+        guards = [t.display for t in self.profile.teams
+                  if t.role == "bandits" and t.group == "guard" and self.team_present(t.key)]
+        if guards:
+            self.log_once("bandits-guard-unsupported",
+                          f"{'、'.join(guards)}：游戏不允许亲卫执行讨伐（讨贼），本队跳过；"
+                          f"请把亲卫改到刷武勋/拉线/铺路", "WARN", every=3600)
         if not self.bandits_enabled_today():
-            self.bandits_available = False
             self.publish("daily", {"task":"bandits", "result":"本周期奖励次数已用完，停止新讨贼；已有队伍继续监控"})
             return
         try:
-            self.bandits_available = game.bandits(not self.dry_run and allow_execute)
+            game.bandits(not self.dry_run and allow_execute)
         except NetworkRecovered:
             raise
         except GameError as exc:
-            self.bandits_available = False
             game.log(f"讨贼：{exc}","WARN")
             self.publish("daily",{"task":"bandits","result":str(exc)})
         finally:

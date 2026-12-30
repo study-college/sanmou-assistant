@@ -71,6 +71,10 @@ def test_reward_detector_requires_icon_near_matching_navigation():
     assert v.reward_chest(image,'drill')
     v.find=lambda *a,**kw:Text('同盟',1,1120,1010,(1080,990,1160,1030))
     assert v.reward_chest(image,'alliance_rewards') is None
+    nation_image=np.zeros((1080,1920,3),np.uint8)
+    nation_image[960:960+h,1150:1150+w]=template
+    v.find=lambda img,labels,*a,**kw:Text('国家',1,1124,1012,(1082,993,1167,1031)) if '国家' in labels else None
+    assert v.reward_chest(nation_image,'alliance_rewards')
     image[:]=0;cv2.circle(image,(1180,978),15,(0,220,255),-1)
     assert v.reward_chest(image,'alliance_rewards') is None
 

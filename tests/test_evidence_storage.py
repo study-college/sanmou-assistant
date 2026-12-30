@@ -7,7 +7,7 @@ import time
 import numpy as np
 import pytest
 
-from sanmou_assistant.evidence import EvidenceLimitError, EvidenceStore, MAX_AGE, unresolved
+from sanmou_assistant.evidence import EvidenceLimitError, EvidenceStore, MAX_AGE
 from sanmou_assistant.game import Game, GameError
 from sanmou_assistant.journal import Journal
 from sanmou_assistant.models import Profile
@@ -53,12 +53,12 @@ def test_pending_in_another_scope_does_not_pin_screenshots(tmp_path, pending_kin
         journal.prepare("main:1", "merit", "target")
     else:
         journal.prepare_daily("visit", {"before": 100})
-    store = EvidenceStore(sessions / "new", lambda: unresolved(journal.db),
+    store = EvidenceStore(sessions / "new",
                           limits={"routine": 8, "actions": 8, "faults": 8})
     first = store.write("dispatch-preflight", b"123456")
     latest = store.write("dispatch-result", b"abcdef")
     assert not first.exists() and latest.read_bytes() == b"abcdef"
-    assert unresolved(journal.db)
+    assert journal.pending("main:1") if pending_kind == "order" else journal.pending_daily("visit")
     journal.close()
 
 

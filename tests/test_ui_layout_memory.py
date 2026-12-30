@@ -145,7 +145,7 @@ def test_corrupt_ui_state_falls_back_to_defaults(tmp_path):
     window = Window(tmp_path)
     assert window.target_table.columnWidth(1) == 150
     assert window.line_table.columnWidth(1) == 150
-    assert window.team_table.columnWidth(2) == 360
+    assert window.team_table.columnWidth(2) == 415
     window.close(); app.processEvents()
 
 

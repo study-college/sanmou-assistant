@@ -7,8 +7,7 @@ from typing import Iterable, Optional
 
 from .locations import single_address
 from .models import ACTION_NAMES, Point, Profile, point_label
-
-LIVE_TARGET_MODES = ("merit", "line")
+LIVE_BACKUP_MODES = ("merit", "line")
 ACTION_LABEL_TO_KEY = {label: key for key, label in ACTION_NAMES.items()}
 DEFAULT_MERIT_ACTIONS = ["attack", "occupy", "guard"]
 DEFAULT_LINE_ACTIONS = ["guard", "attack", "march"]
@@ -236,7 +235,7 @@ def set_backup_point(
     active: bool = False,
 ) -> Profile:
     """更新武勋备用征兵点或拉线按队征兵点。"""
-    if mode not in LIVE_TARGET_MODES:
+    if mode not in LIVE_BACKUP_MODES:
         raise ValueError(f"不支持的征兵点模式 {mode!r}；仅支持 merit 或 line")
     updated = copy.deepcopy(profile)
     if mode == "merit":
@@ -259,16 +258,16 @@ def set_backup_point(
                     name=parsed_name, x=px, y=py, expected_name=expected, enabled=True)
         elif enabled is None:
             raise ValueError("请提供征兵点地址/坐标，或指定 clear=True / enabled 开关")
-    else:
+    elif mode == "line":
         key = (team_key or "").strip()
         if key == "all":
-            target_keys = [t.key for t in updated.teams if t.group == "main" and t.role == "line"]
+            target_keys = [t.key for t in updated.teams if t.role == "line"]
             if not target_keys:
                 raise ValueError("当前没有配置为拉线的队伍，请指定具体队伍键（如 main:1）")
         else:
-            valid_keys = {t.key for t in updated.teams if t.group == "main"}
+            valid_keys = {t.key for t in updated.teams if t.group in ("main", "guard")}
             if key not in valid_keys:
-                raise ValueError(f"请指定有效的主城队伍键（例如 main:1～main:5），收到：{key!r}")
+                raise ValueError(f"请指定有效队伍键（例如 main:1 或 guard:1），收到：{key!r}")
             target_keys = [key]
         if clear:
             for k in target_keys:
@@ -300,8 +299,7 @@ def merge_live_target_fields(
 ) -> tuple[Profile, set[str]]:
     """只将允许运行中热更新的白名单字段合并到 base，返回 (新 Profile, 变更模块集合)。
 
-    白名单：targets、line_targets、backup_enabled、merit_backup、line_backups。
-    不碰实例、包名、账号、主城、队伍角色、铺路路线等需停机生效的字段。
+    不碰实例、包名、账号、主城、队伍角色与铺路路线等需停机生效的字段。
     """
     merged = copy.deepcopy(base)
     before_merit = (

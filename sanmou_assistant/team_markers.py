@@ -370,11 +370,18 @@ class TeamMarkerReader:
             }
         scores = self._scores(image, slot, dx)
         ranked = sorted(scores.items(), key=lambda kv: kv[1][0], reverse=True)
-        # 建筑边缘可能把血条测偏。本行窗口漏掉原位时，只额外接受原位的强匹配。
-        if offset is None and abs(dx) > SEARCH_DX and ranked[0][1][0] < MATCH_MIN:
-            nominal = sorted(self._scores(image, slot).items(), key=lambda kv: kv[1][0], reverse=True)
-            if nominal[0][1][0] >= MATCH_MIN:
-                dx, ranked = 0, nominal
+        # 建筑/树木边缘可能把血条 dx 测偏（偏左漏原位，或驻扎左移 -25px 时被右侧绿树拉回 0/+6）。
+        # 未达强匹配时，对其余已知布局锚点补扫：强匹配直接命中，近失（>= BEST_IDLE_MAX）
+        # 也接管锚点以保住 unknown，防止退回测偏窗口把真实角标误报成空闲。
+        if offset is None and ranked[0][1][0] < MATCH_MIN:
+            best_alt = (ranked[0][1][0], dx, ranked)
+            for anchor in HUD_OFFSETS:
+                if abs(anchor - dx) <= SEARCH_DX:
+                    continue
+                alt = sorted(self._scores(image, slot, anchor).items(), key=lambda kv: kv[1][0], reverse=True)
+                if alt[0][1][0] >= BEST_IDLE_MAX and alt[0][1][0] > best_alt[0]:
+                    best_alt = (alt[0][1][0], anchor, alt)
+            _, dx, ranked = best_alt
         best_state, (best_score, local_dx, local_dy) = ranked[0]
         second_state, (second_score, *_rest) = ranked[1] if len(ranked) > 1 else ("unknown", (-2.0, 0, 0))
         glyphs = self.glyph_candidates(image, slot, dx)

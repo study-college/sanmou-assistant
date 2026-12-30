@@ -94,13 +94,16 @@ def test_camera_moves_invalidate_the_view():
         game.locate_team(2)
     assert game.view_point is None
 
-    # 视野缩放
+    # 视野缩放（真实生产路径 zoom_in_to_sandbox）
     game = _game()
     game.note_view(POINT)
-    game.d = SimpleNamespace(long_press=lambda *a: None)
-    game.capture = lambda *args: "frame"
-    game.v = SimpleNamespace(map_zoom_point=lambda image, zoom_in=True: (10, 10))
-    assert game.map_zoom(True) is True
+    game.d = SimpleNamespace(long_press=lambda *a: None,
+                             control=SimpleNamespace(sleep=lambda s: None))
+    frames = iter(["worldmap", "sandbox"])
+    game.capture = lambda *args: next(frames)
+    game.v = SimpleNamespace(page=lambda image, verify=True: image,
+                             map_zoom_point=lambda image, zoom_in=True: (10, 10))
+    assert game.zoom_in_to_sandbox() is True
     assert game.view_point is None
 
     # 未知页面的往返拖动

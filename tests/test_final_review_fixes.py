@@ -64,8 +64,8 @@ def test_marker_batch_prefers_read_slots_and_keeps_wounded_overlay():
     reader = BatchReader()
     states = marker_game(reader).read_all_marker_states()
     assert reader.calls == [(FRAME, (1, 2))], "批量可用时应一次读出全部槽位"
-    assert states[1]["state"] == "idle"
-    assert states[2]["state"] == "wounded" and states[2]["wounded"] is True
+    assert states["main:1"]["state"] == "idle"
+    assert states["main:2"]["state"] == "wounded" and states["main:2"]["wounded"] is True
 
 
 def test_marker_batch_falls_back_to_per_slot_reader():
@@ -84,7 +84,7 @@ def test_marker_batch_falls_back_to_per_slot_reader():
     reader = LegacyReader()
     states = marker_game(reader).read_all_marker_states()
     assert reader.slots == [1, 2], "旧 reader 没有 read_slots 时应回退逐槽读取"
-    assert set(states) == {1, 2}
+    assert set(states) == {"main:1", "main:2"}
 
 
 class RaisingBatchReader:

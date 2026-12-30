@@ -546,8 +546,8 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_switch.add_argument("--keep-others", action="store_true", help="保留列表中其他目标的原启用状态（默认停用旧目标）")
 
     p_backup = sub.add_parser("set-backup", parents=[common], help="热更新武勋备用征兵点或拉线按队征兵点")
-    p_backup.add_argument("--mode", choices=["line", "merit"], required=True, help="征兵点类型：line 或 merit")
-    p_backup.add_argument("--team", default="", help="拉线队伍键，例如 main:1（或 all 表示全部拉线队）")
+    p_backup.add_argument("--mode", choices=["line", "merit"], required=True, help="模式：line 或 merit")
+    p_backup.add_argument("--team", default="", help="队伍键，例如 main:1（或 all 表示全部对应角色队伍）")
     p_backup.add_argument("--address", default="", help="游戏分享地址，例如 营帐(634,266)")
     p_backup.add_argument("--name", default="", help="地点名称备注（可选）")
     p_backup.add_argument("--x", type=int, default=None, help="X 坐标")

@@ -35,6 +35,34 @@
       "captured_at": ""
     },
     {
+      "state": "busy",
+      "file": "busy-5.png",
+      "source": "artifacts/team-marker-calibration/2026-11-28-enemy-mode-busy",
+      "slot": 1,
+      "captured_at": "2026-11-28T21:12:27+08:00"
+    },
+    {
+      "state": "busy",
+      "file": "busy-6.png",
+      "source": "artifacts/team-marker-calibration/2026-11-28-enemy-mode-busy",
+      "slot": 3,
+      "captured_at": "2026-11-28T21:12:27+08:00"
+    },
+    {
+      "state": "entrust",
+      "file": "entrust-1.png",
+      "source": "artifacts/team-marker-calibration/2026-11-18-entrust",
+      "slot": 2,
+      "captured_at": "2026-11-18T15:04:45+08:00"
+    },
+    {
+      "state": "entrust",
+      "file": "entrust-2.png",
+      "source": "artifacts/team-marker-calibration/2026-11-18-entrust",
+      "slot": 3,
+      "captured_at": "2026-11-18T15:04:45+08:00"
+    },
+    {
       "state": "fighting",
       "file": "fighting-1.png",
       "source": "artifacts/team-marker-calibration/battle-01",
@@ -182,6 +210,41 @@
       "captured_at": "2026-11-02T17:1"
     },
     {
+      "state": "guard",
+      "file": "guard-3.png",
+      "source": "artifacts/team-marker-calibration/2026-12-03-red-guard",
+      "slot": 4,
+      "captured_at": "2026-11-29T18:37:29+08:00"
+    },
+    {
+      "state": "guard_recruiting",
+      "file": "guard_recruiting-1.png",
+      "source": "artifacts/team-marker-calibration/2026-11-28-guard-recruiting",
+      "slot": 3,
+      "captured_at": "2026-11-28T16:17:42+08:00"
+    },
+    {
+      "state": "guard_recruiting",
+      "file": "guard_recruiting-2.png",
+      "source": "artifacts/team-marker-calibration/2026-11-28-guard-recruiting",
+      "slot": 3,
+      "captured_at": "2026-11-28T16:17:42+08:00"
+    },
+    {
+      "state": "guard_recruiting",
+      "file": "guard_recruiting-3.png",
+      "source": "artifacts/team-marker-calibration/2026-11-30-enemy-mode-guard-recruiting",
+      "slot": 1,
+      "captured_at": "2026-11-30T11:09:27+08:00"
+    },
+    {
+      "state": "guard_recruiting",
+      "file": "guard_recruiting-4.png",
+      "source": "artifacts/team-marker-calibration/2026-11-30-enemy-mode-guard-recruiting",
+      "slot": 2,
+      "captured_at": "2026-11-30T11:09:27+08:00"
+    },
+    {
       "state": "march",
       "file": "march-1.png",
       "source": "artifacts/team-marker-calibration/frame-01",
@@ -201,6 +264,20 @@
       "source": "artifacts/team-marker-calibration/frame-04",
       "slot": 3,
       "captured_at": "2026-11-02T17:1"
+    },
+    {
+      "state": "siege_transfer",
+      "file": "siege_transfer-1.png",
+      "source": "artifacts/team-marker-calibration/2026-11-16-siege-transfer",
+      "slot": 3,
+      "captured_at": ""
+    },
+    {
+      "state": "siege_transfer_stay",
+      "file": "siege_transfer_stay-1.png",
+      "source": "artifacts/team-marker-calibration/2026-11-16-siege-transfer-stay",
+      "slot": 2,
+      "captured_at": "2026-11-16T11:34:51.177716+08:00"
     },
     {
       "state": "stationary",
@@ -243,33 +320,6 @@
       "source": "artifacts/team-marker-calibration/frame-04",
       "slot": 1,
       "captured_at": "2026-11-02T17:1"
-    },
-    {
-      "state": "siege_transfer",
-      "file": "siege_transfer-1.png",
-      "source": "artifacts/team-marker-calibration/2026-11-16-siege-transfer",
-      "slot": 3
-    },
-    {
-      "state": "siege_transfer_stay",
-      "file": "siege_transfer_stay-1.png",
-      "source": "artifacts/team-marker-calibration/2026-11-16-siege-transfer-stay",
-      "slot": 2,
-      "captured_at": "2026-11-16T11:34:51.177716+08:00"
-    },
-    {
-      "state": "entrust",
-      "file": "entrust-1.png",
-      "source": "artifacts/analysis-2026-11-18-marker-unknown-cases",
-      "slot": 2,
-      "captured_at": "2026-11-18T15:04:45+08:00"
-    },
-    {
-      "state": "entrust",
-      "file": "entrust-2.png",
-      "source": "artifacts/analysis-2026-11-18-marker-unknown-cases",
-      "slot": 3,
-      "captured_at": "2026-11-18T14:38:28+08:00"
     }
   ]
 }

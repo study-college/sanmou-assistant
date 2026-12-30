@@ -53,6 +53,17 @@ def quantity(text: str) -> int | None:
     return round(float(match[1]) * {None: 1, "万": 10000, "亿": 100000000}[match[2]])
 
 
+def clean_label(text: str) -> str:
+    """剥掉低分辨率识别粘连在栏目名前的装饰圆点。
+
+    2026-12-07 真帧：`page()` 首遍把检测短边压到 128 后，`·资源获取` /
+    `·今日可进行事项` 的装饰圆点会与文字并进同一个检测框，精确匹配永远不中，
+    页型落到 `unknown`（战事批复页）。圆点只是版面装饰，不属于文案，统一在
+    识别出口剥掉；不改内部空格与其余字符，数值与文案调用方口径不变。
+    """
+    return text.strip().lstrip("·•").strip()
+
+
 def clock_seconds(text: str) -> int | None:
     match = re.search(r"(?<!\d)(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?", text)
     if not match:
@@ -61,15 +72,16 @@ def clock_seconds(text: str) -> int | None:
     return int(a)*3600 + int(b)*60 + int(c) if c is not None else int(a)*60+int(b)
 
 
-def sandbox_hud(bottom: str, xunfang: bool) -> bool:
-    """沙盘 HUD 判据（纯函数）：底栏导航 + 右下角“寻访”徽记。
+SANDBOX_NAV_LABELS = ("武将", "同盟", "国家", "职业", "征战", "证战")
+HIDE_PANEL_ANCHORS = [
+    "隐藏部队模型", "隐藏部队名字", "隐藏行军线", "隐藏建筑名字",
+    "隐藏战术指令", "隐藏同盟计划", "隐藏国家计划", "最低视角",
+]
 
-    用户 2026-11-13：顶部资源栏背后是半透明地图，地图标签会压上来，不能拿顶部当判据。
-    沙盘界面上底栏“武将/同盟/职业/征战”和右下角“寻访”必定存在；寻访用模板匹配，
-    比 OCR 稳（隐藏模式的“隐藏”小字会盖住“寻访”两个字的底部）。
-    """
-    third = any(name in bottom for name in ("职业", "征战", "证战", "业", "战"))
-    return bool(xunfang and "武将" in bottom and "同盟" in bottom and third)
+
+def sandbox_hud(bottom: str, xunfang: bool) -> bool:
+    """沙盘 HUD 判据（纯函数）：右下角固定“寻访”徽记 + 底栏任意一个导航按钮。"""
+    return bool(xunfang and any(name in bottom for name in SANDBOX_NAV_LABELS))
 
 
 class Vision:
@@ -151,10 +163,10 @@ class Vision:
 
     def reward_chest(self, image, task):
         """只认已核对底栏文字右上方的宝箱；金色圆点、文字和其他位置不算。"""
-        label = {"drill": "征战", "alliance_rewards": "同盟"}.get(task)
-        if not label:
+        labels = {"drill": ["征战", "证战"], "alliance_rewards": ["同盟", "国家"]}.get(task)
+        if not labels:
             return None
-        anchor = self.find(image, [label, "证战"] if task == "drill" else [label], (850, 970, 1770, 1065), exact=True)
+        anchor = self.find(image, labels, (850, 970, 1770, 1065), exact=True)
         if anchor is None:
             return None
         x0, x1 = max(0, round(anchor.x-20)), min(1920, round(anchor.x+150))
@@ -224,7 +236,7 @@ class Vision:
                 continue
             b = np.asarray(box) / scale
             left, top, right, bottom = float(b[:, 0].min()+x0), float(b[:, 1].min()+y0), float(b[:, 0].max()+x0), float(b[:, 1].max()+y0)
-            spans.append(Text(label.strip(), float(score), (left+right)/2, (top+bottom)/2, (left, top, right, bottom)))
+            spans.append(Text(clean_label(label), float(score), (left+right)/2, (top+bottom)/2, (left, top, right, bottom)))
         if spans:
             self.saw_text = True
         self.cache[key] = tuple(spans)
@@ -257,7 +269,7 @@ class Vision:
                 x0, x1 = x0 + 750, x1 + 750
             else:  # 中心在上半（含跨缝框）：按左条处理，框底压回条内
                 y1 = min(y1, 175)
-            spans.append(Text(label.strip(), float(score), (x0 + x1) / 2, (y0 + y1) / 2,
+            spans.append(Text(clean_label(label), float(score), (x0 + x1) / 2, (y0 + y1) / 2,
                               (x0, y0, x1, y1)))
         if spans:
             self.saw_text = True
@@ -269,7 +281,29 @@ class Vision:
         crop = image[y0:y1, x0:x1]
         if not crop.size:
             return []
-        results, _ = self.ocr(crop, use_cls=False)
+        detector = getattr(self.ocr, "text_det", None)
+        saved_limit = getattr(detector, "limit_side_len", None)
+        capped = False
+        if (detector is not None and isinstance(saved_limit, int) and saved_limit > 128
+                and getattr(detector, "limit_type", None) == "min"):
+            h, w = crop.shape[:2]
+            if h > 0 and w > 0:
+                # 复核允许最多 2× 原生放大：RapidOCR 的 min 限长对小图本就会放大，
+                # 完全不放大时 175px 高的月卡条只按 128 识别，会把「一键领取」读成
+                # 「键领取」而落到 unknown。上限仍受扁长条 1920 宽预算与 saved_limit 约束，
+                # 避免 12-04 之前 1920 宽扁长条被插值膨胀出上千万像素的性能问题。
+                native_cap = min(saved_limit, h, w)
+                target_limit = max(128, min(saved_limit, native_cap * 2))
+                if w > h and w * (target_limit / h) > 1920:
+                    target_limit = max(128, round(1920 * h / w))
+                if target_limit < saved_limit:
+                    detector.limit_side_len = target_limit
+                    capped = True
+        try:
+            results, _ = self.ocr(crop, use_cls=False)
+        finally:
+            if capped:
+                detector.limit_side_len = saved_limit
         self.checkpoint()
         spans = []
         for box, label, score in results or []:
@@ -278,7 +312,7 @@ class Vision:
             b = np.asarray(box)
             left, top = float(b[:, 0].min() + x0), float(b[:, 1].min() + y0)
             right, bottom = float(b[:, 0].max() + x0), float(b[:, 1].max() + y0)
-            spans.append(Text(label.strip(), float(score), (left + right) / 2, (top + bottom) / 2,
+            spans.append(Text(clean_label(label), float(score), (left + right) / 2, (top + bottom) / 2,
                               (left, top, right, bottom)))
         return spans
 
@@ -325,11 +359,6 @@ class Vision:
                         return Text(value,min(t.score for t in group),(left+right)/2,(top+bottom)/2,(left,top,right,bottom))
         return None
 
-    @staticmethod
-    def band_text(spans: list[Text], rect) -> str:
-        x0, y0, x1, y1 = rect
-        return " | ".join(t.text for t in spans if x0 <= t.x <= x1 and y0 <= t.y <= y1)
-
     def signin_count(self, image) -> int | None:
         # 累计计数的描边艺术字容易漏检，先读原图，再提取金色数字。
         spans = self.read(image, (417,916,520,986))
@@ -368,19 +397,6 @@ class Vision:
         if len(set(readings)) == 1 and (not original or str(readings[0]).startswith(original)):
             return readings[0]
         return None
-
-    @staticmethod
-    def highlighted_signin_card(image, card: Text) -> bool:
-        left,right = int(card.x-75),int(card.x+75)
-        top,bottom = int(card.y-31),int(card.y+166)
-        if left < 0 or right > image.shape[1] or bottom > image.shape[0]:
-            return False
-        hsv = cv2.cvtColor(image[top:bottom,left:right],cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv,(15,35,165),(40,255,255))
-        edges = np.zeros(mask.shape,np.uint8)
-        edges[:6,:] = edges[-6:,:] = 255
-        edges[:,:6] = edges[:,-6:] = 255
-        return cv2.countNonZero(cv2.bitwise_and(mask,edges)) > cv2.countNonZero(edges)*.22
 
     @staticmethod
     def reward_claimed(image, rect) -> bool:
@@ -541,26 +557,33 @@ class Vision:
         # 只给页面识别使用较小的检测尺寸；兵力、次数和金额仍按原精度读取。
         detector = getattr(self.ocr, "text_det", None)
         original = getattr(detector, "limit_side_len", None)
+        first_exact = []
         try:
             if original is not None:
                 detector.limit_side_len = 128
             self.saw_text = False
             # 帧内共享上下文只覆盖这一次识别：帧对象、检测限长和带结果都按本次识别重建，
-            # 结束或异常立即清空，绝不跨帧/跨次复用（含 480 复核是独立的一次识别）。
-            self._page_ctx = {"image": image, "limit": getattr(detector, "limit_side_len", None), "regions": []}
+            # 结束或异常立即清空，绝不跨帧/跨次复用。
+            ctx1 = {"image": image, "limit": getattr(detector, "limit_side_len", None), "regions": []}
+            self._page_ctx = ctx1
             result = self._page(image)
+            first_exact = [(r, s) for r, s in ctx1["regions"] if min(r[2] - r[0], r[3] - r[1]) <= 128]
         finally:
             self._page_ctx = None
             if original is not None:
                 detector.limit_side_len = original
         # 一帧里连一个字都没读到（切页动画、黑屏）时原精度复核也读不出页型，
         # 只白花几秒；只有读到了文字但页型仍不明时才用更高精度再核一次。
-        # 复核用 480 而不是模型默认的 736：战事批复页在 400 以下会漏检，480 起正常，
-        # 耗时约为 736 的六成。
+        # 复核用 480 而不是模型默认的 736：战事批复页在 400 以下会漏检，480 起正常；
+        # 首遍短边 ≤128 的小条已是原生分辨率，直接沿用首遍结果免重复扫描。
         if result == "unknown" and verify and original is not None and self.saw_text:
             try:
                 detector.limit_side_len = min(int(original), self.FALLBACK_DETECT_LIMIT)
-                self._page_ctx = {"image": image, "limit": getattr(detector, "limit_side_len", None), "regions": []}
+                self._page_ctx = {
+                    "image": image,
+                    "limit": getattr(detector, "limit_side_len", None),
+                    "regions": list(first_exact),
+                }
                 result = self._page(image)
             finally:
                 self._page_ctx = None
@@ -576,21 +599,6 @@ class Vision:
             self.emit("vision", {"stage":"page", "page":result, "seconds":round(seconds,3)})
         return result
 
-    def selected_sandbox(self, image) -> bool:
-        """核对“沙盘里选中了地块”的组合证据（寻访徽章 + 地块动作菜单 + 底栏）。
-
-        `_page()` 已通过底栏与寻访徽章直接识别沙盘；此方法保留为独立核对辅助入口，
-        用于校验选中地块帧是否同时具备沙盘底栏与动作菜单证据。
-        """
-        if not self.sandbox_badge(image):
-            return False
-        if not self.action_buttons(image):
-            return False
-        left_zone = self.read(image, (0, 885, 430, 1075))
-        bottom = " | ".join(t.text for t in left_zone if t.y >= 930)
-        bottom += " | " + self.joined(image, (700, 930, 1915, 1075))
-        return sandbox_hud(bottom, True)
-
     def _page(self, image) -> str:
         prompt, _ = self.connection_prompt(image)
         if prompt:
@@ -599,6 +607,11 @@ class Vision:
             return "bandit_assist_confirm"
         if self.confirm_dialog(image) is not None:
             return "dispatch_confirm"
+        if self.battle_retreat_prompt(image) is not None:
+            return "battle_retreat_confirm"
+        # 2026-11-26 实机：低体力出征会弹「是否前往补充体力」，不认会造成全 Worker 停等。
+        if self.stamina_insufficient_prompt(image) is not None:
+            return "stamina_insufficient_prompt"
         # 体力和补给提示都盖在结果页上，先识别模态再看底层页面。
         if self.pave_stamina_prompt(image) is not None:
             return "pave_stamina_prompt"
@@ -626,8 +639,12 @@ class Vision:
             rested_selection = self.find(image, ["休整状态"], (475, 675, 1265, 760)) and self.find(image, ["调动", "攻城", "攻占", "驻守", "行军"], (750, 20, 1190, 125), exact=True)
             if selection or rested_selection:
                 if self.find(image, ["出征", "出证"], (1540, 932, 1895, 1036), exact=True):
-                    if any(self.deployment_status(image, slot) != "unknown" for slot in range(1, 6)):
+                    if self._any_deployment_card_visible(image):
                         return "deployment"
+            # 2026-12-01 实机：城外多建筑可选撤退点时弹出「请选择撤退的地点」，右下角为黄色「撤退」按钮。
+            if (self.find(image, ["请选择撤退的地点", "选择撤退的地点"], (400, 665, 1180, 755))
+                    and self.find(image, ["撤退"], (1540, 932, 1895, 1036), exact=True)):
+                return "retreat_destination"
         # 顶部左右两条固定标题区（~200 ms）：明确的一级全屏页（地图沙盘/部队总览/部队）不会与
         # 强敌预警并存，提前返回可省掉高频导航与读队页上的 ~1s 全宽 enemy_warning 扫描。
         header = " | ".join(t.text for t in self._page_headers(image))
@@ -653,20 +670,17 @@ class Vision:
             return "blocked"
         if "乔妹助手" in header and self.find(image, ["乔妹问答"], (0, 800, 260, 935), exact=True):
             return "guide"
-        if "同盟" in header and self.find(image, ["战事", "战争"], (1040, 440, 1320, 630), exact=True):
-            if self.find(image, ["成员"], (1260, 970, 1475, 1060), exact=True):
+        if "同盟" in header or "国家" in header:
+            if (self.find(image, ["战事", "战争"], (900, 380, 1500, 700))
+                    or self.find(image, ["成员", "官职", "科技", "捐献", "法令"], (600, 900, 1850, 1075))):
                 return "alliance"
         if "领土" in header and self.find(image, ["开垦"], (120, 210, 1790, 305), exact=True):
             return "territory"
-        if "部队总览" in header:
-            return "overview"
         # 个人信息页（点头像进入）：左上标题 + 个人数据/武勋栏共同确认，避免把聊天里
         # 的同名词当页面。武勋读数只在这一个已确认页面上取。
         if "个人信息" in header and ("个人数据" in self.joined(image, (1150, 640, 1900, 790))
                                      or "武勋" in self.joined(image, (1500, 430, 1720, 520))):
             return "profile"
-        if "部队" in header and ("阵" in header or "交换" in self.joined(image, (310, 95, 410, 270))):
-            return "team"
         if "城务" in header:
             return "affairs"
         if "战争" in header:
@@ -687,26 +701,25 @@ class Vision:
             if '再寻访' in self.joined(image,(570,140,1370,230)) and self.find(image,['招贤纳士'],(140,130,380,250),exact=True) is None:
                 return "visit_result"
             return "visit"
-        if "地图沙盘" in header or "地图染色" in header:
-            return "worldmap"
         if self.find(image, ["请选择建筑"], (0, 610, 450, 750), exact=True):
-            cards = self.joined(image, (0, 710, 1160, 800))
-            if all(name in cards for name in ("君王殿", "民居", "征兵所")):
+            cards = self.joined(image, (0, 710, 1900, 820))
+            if any(name in cards for name in ("君王殿", "民居", "征兵所", "仓库", "磨坊", "林场", "铁矿", "石矿", "研究所")):
                 return "city_buildings"
         # 非黄色按钮或快速通道未命中时仍走完整判定，灰色“出征不可用”也属于出征页。
         selection = self.find(image, ["请选择出征部队", "选择部队自动铺路"], (475, 675, 1265, 760))
         rested_selection = self.find(image, ["休整状态"], (475, 675, 1265, 760)) and self.find(image, ["调动", "攻城", "攻占", "驻守", "行军"], (750, 20, 1190, 125), exact=True)
         if selection or rested_selection:
             if self.find(image, ["出征", "出证"], (1540, 932, 1895, 1036), exact=True):
-                if any(self.deployment_status(image, slot) != "unknown" for slot in range(1, 6)):
+                if self._any_deployment_card_visible(image):
                     return "deployment"
         # 土地详情能遮住资源栏；沙盘还需用底部导航及右侧队伍页码交叉确认。
         # 左条与上方聊天面板同帧共享一次识别（见 chat_close_point）；判读底栏时只看
         # y≥930 的导航行，与旧左条 (20,930,430,1075) 口径一致，避免聊天内容里的
         # 「前往」被误判成世界地图按钮。右条含武将/同盟/职业/征战/寻访导航。
         left_zone = self.read(image, (0, 885, 430, 1075))
+        right_bottom = self.read(image, (600, 930, 1915, 1080))
         bottom = " | ".join(t.text for t in left_zone if t.y >= 930)
-        bottom += " | " + self.joined(image, (700, 930, 1915, 1075))
+        bottom += " | " + " | ".join(t.text for t in right_bottom if t.x >= 700 and t.y <= 1075)
         if "前往" in bottom:
             return "worldmap"
         # 出城与聊天文字相邻；独立核对按钮（左侧条已扫，这里只过滤共享结果），
@@ -715,13 +728,15 @@ class Vision:
             return "city"
         if sandbox_hud(bottom, self.sandbox_badge(image)):
             return "sandbox"
+        # 先扫外包中央区域供下方 center 与 monthly_claimed 同帧共享，避免重复 OCR。
+        self.read(image, (350, 170, 1550, 850))
         center = self.joined(image, (450, 250, 1470, 800))
         if any(s in center for s in ("其他地方登录", "其他设备登录", "重新登录", "连接已断开")):
             return "blocked"
         if "一键领取" in self.joined(image, (700, 825, 1250, 1000)):
             return "monthly"
         claimed = self.joined(image, (350, 170, 1550, 850))
-        if all(s in claimed for s in ("千石禄", "万石禄", "今日俸禄", "已领取")):
+        if "已领取" in claimed and any(s in claimed for s in ("千石禄", "万石禄", "今日俸禄")):
             return "monthly_claimed"
         # 兜底:「点击空白处关闭」类活动/奖励弹层压暗底层页面,具体页型全部识别失败后才落到这里;
         # 以底部通用关闭文案为准,不写死弹层标题。月卡等带实体按钮的面板已在上方先行识别,不会被点掉。
@@ -796,7 +811,8 @@ class Vision:
         rects = {"overview": (1680, 55, 1860, 190), "reserve": (1680, 55, 1860, 190),
                  "war": (1680, 85, 1860, 230), "rally": (1680, 85, 1860, 230),
                  "territory": (1680, 85, 1860, 230), "camp_recruit": (1680, 85, 1860, 230),
-                 "deployment": (1740, 450, 1915, 645), "camp_recruit_list": (1740, 530, 1915, 720),
+                 "deployment": (1740, 450, 1915, 645), "retreat_destination": (1740, 450, 1915, 645),
+                 "camp_recruit_list": (1740, 530, 1915, 720),
                  "monthly": (1580, 35, 1810, 210), "monthly_claimed": (1580, 35, 1810, 210)}
         rect = rects.get(page)
         return self.gold_control(image, "panel-close-mask.png", rect, minimum=.85,
@@ -805,11 +821,6 @@ class Vision:
     def dismiss_point(self, image):
         label = self.find(image, ["点击空白处关闭"], (400, 940, 1550, 1080), exact=True)
         return (label.x, label.y) if label else None
-
-    def sandbox_menu_point(self, image):
-        if self.page(image) != "sandbox":
-            return None
-        return self.gold_control(image, "sandbox-menu-mask.png", (1580, 930, 1750, 1065))
 
     def sandbox_badge(self, image, minimum=.75) -> bool:
         """右下角“寻访”徽记是否存在；沙盘页型的硬证据（不受顶部半透明资源栏影响）。"""
@@ -854,9 +865,20 @@ class Vision:
             _, score, _, location = cv2.minMaxLoc(result)
             if best is None or score > best[0]:
                 best = (float(score), x0+location[0]+width/2, y0+location[1]+height/2)
-        if best is None or best[0] < self.MAP_ZOOM_MIN:
-            return None
-        return (round(best[1]), round(best[2]))
+        if best is not None and best[0] >= self.MAP_ZOOM_MIN:
+            return (round(best[1]), round(best[2]))
+        # 2026-12-11 实机：map-zoom-in-mask.png 下半截包含旧截背景阴影，雪地背景下整图得分会掉至 ~0.49；
+        # 退而只比对模板上部纯图标核心（无背景阴影，高门槛 0.78），雪地/草地均 ≥0.90 且弹层/出征页 <0.50。
+        if zoom_in and template.shape[0] >= 45 and template.shape[1] >= 65:
+            glyph = template[0:45, 8:65]
+            if glyph.shape[0] <= roi.shape[0] and glyph.shape[1] <= roi.shape[1]:
+                result = cv2.matchTemplate(roi, glyph, cv2.TM_CCOEFF_NORMED)
+                _, score, _, location = cv2.minMaxLoc(result)
+                if float(score) >= .78:
+                    cx = x0 + (location[0] - 8) + template.shape[1] / 2
+                    cy = y0 + location[1] + template.shape[0] / 2
+                    return (round(cx), round(cy))
+        return None
 
     def city_building_point(self, image):
         if self.page(image) != "city":
@@ -921,14 +943,14 @@ class Vision:
             if not (450 <= w <= 1000 and 230 <= h <= 650 and area >= w*h*.55):
                 continue
             labels = self.joined(image, (int(x), int(y), int(x+w), int(y+h))).replace(" ", "")
-            if all(label in labels for label in ("优惠券", "积分商城", "会员卡", "福利活动")):
+            if sum(label in labels for label in ("优惠券", "积分商城", "会员卡", "福利活动", "礼券", "游戏会员")) >= 2:
                 return (int(x), int(y), int(x+w), int(y+h))
         return None
 
     def bandit_assist_prompt(self, image):
         # 仅处理奖励耗尽的这一种二次确认，不能把任意“提示/确定”当可接受订单。
         text = self.joined(image, (560, 480, 1370, 590)).replace(" ", "")
-        if not all(s in text for s in ("讨伐贼寇奖励次数已用尽", "仍可帮助其他主", "是否确认")):
+        if not (("讨伐贼寇" in text or "奖励次数" in text) and any(s in text for s in ("已用尽", "用完", "帮助其他", "协助"))):
             return None
         cancel = self.find(image, ["取消"], (570, 610, 895, 707), exact=True)
         confirm = self.find(image, ["确定"], (1020, 610, 1355, 707), exact=True)
@@ -940,7 +962,7 @@ class Vision:
         if self.find(image, ["提示"], (820, 345, 1110, 445), exact=True) is None:
             return None
         body = self.joined(image, (560, 470, 1350, 545)).replace(" ", "")
-        if "是否确认出征" not in body or not all(word in body for word in terms):
+        if not any(q in body for q in ("是否确认出征", "确认出征", "继续出征")) or not any(word in body for word in terms):
             return None
         cancel = self.find(image, ["取消"], (650, 655, 810, 730), exact=True)
         confirm = self.find(image, ["确定", "确认", "确认出征", "继续出征"],
@@ -956,11 +978,31 @@ class Vision:
 
     def pave_stamina_prompt(self, image):
         """派往铺路地块时出现的体力消耗提示。"""
-        return self._dispatch_resource_prompt(image, "pave_stamina", ("铺路地块", "消耗体力"))
+        return self._dispatch_resource_prompt(image, "pave_stamina", ("铺路", "消耗体力"))
 
     def supply_prompt(self, image):
         """补给降低战斗伤害时的出征确认。"""
         return self._dispatch_resource_prompt(image, "supply", ("补给",))
+
+    def stamina_insufficient_prompt(self, image):
+        """出征时「部队中武将体力不足，是否前往补充体力？」提示。
+
+        2026-11-26 夜间实机真帧：标题「提示」+ 正文「部队中武将体力不足，是否前往补充体力？」
+        +「取消」/「前往」。只认这一整句且两个按钮都读到才返回，避免把任意「提示」弹层当成它。
+        调用方点「取消」= 不前往补充体力入口，留在当前页由原任务按现场复核；绝不点「前往」。
+        """
+        if self.find(image, ["提示"], (820, 345, 1110, 445), exact=True) is None:
+            return None
+        body = self.joined(image, (560, 470, 1370, 610)).replace(" ", "")
+        if not ("体力不足" in body or "补充体力" in body):
+            return None
+        cancel = self.find(image, ["取消"], (570, 610, 895, 707), exact=True)
+        go = self.find(image, ["前往"], (1020, 610, 1355, 707), exact=True)
+        if cancel is None or go is None:
+            return None
+        return {"kind": "stamina_insufficient", "body": body,
+                "cancel_point": (round(cancel.x), round(cancel.y)),
+                "go_point": (round(go.x), round(go.y))}
 
     def confirm_dialog(self, image):
         """出征前的二次确认弹窗：未加点武将 / 未携带满战法。
@@ -972,9 +1014,10 @@ class Vision:
         if self.find(image, ["提示"], (820, 345, 1110, 445), exact=True) is None:
             return None
         body = self.joined(image, (560, 480, 1370, 600)).replace(" ", "")
-        kinds = {"部队有未加点的武将": "unleveled", "部队未携带满战法": "unfull_skill"}
-        kind = next((value for key, value in kinds.items() if key in body), None)
-        if kind is None or "是否继续出征" not in body:
+        kind = ("unleveled" if "未加点" in body
+                else "unfull_skill" if ("未携带" in body or "满战法" in body or "战法" in body)
+                else None)
+        if kind is None:
             return None
         confirm = self.find(image, ["继续出征"], (560, 605, 1010, 715), exact=True)
         leave = self.find(image, ["前往加点", "前往调整"], (1010, 605, 1420, 715), exact=True)
@@ -983,6 +1026,31 @@ class Vision:
         return {"kind": kind, "body": body,
                 "continue_point": (round(confirm.x), round(confirm.y)),
                 "leave_point": (round(leave.x), round(leave.y))}
+
+    def battle_retreat_prompt(self, image):
+        """游戏全局战斗撤退提示框（如定位队伍时误触部队下方回城/撤退按钮）。
+
+        2026-11-25 实机真帧（194204-transition-not-recognized.png）：
+        标题「提示」+ 正文「本场战斗后部队将会撤退，确认吗？」+「取消」/「确定」。
+        同时兼容旧版「部队处于战斗状态…确认撤退」提示；复用 confirm_dialog 同一标题/正文/按钮
+        区域，同帧共享 OCR 无额外热路径成本。任一项读不齐返回 None，调用方不得盲点。
+        """
+        if self.find(image, ["提示"], (820, 345, 1110, 445), exact=True) is None:
+            return None
+        body = self.joined(image, (560, 480, 1370, 600)).replace(" ", "")
+        matched = (
+            ("战斗后" in body and "撤退" in body and "确认" in body)
+            or ("部队处于战斗状态" in body and "确认撤退" in body)
+        )
+        if not matched:
+            return None
+        cancel = self.find(image, ["取消"], (560, 605, 1010, 715), exact=True)
+        confirm = self.find(image, ["确定", "确认"], (1010, 605, 1420, 715), exact=True)
+        if cancel is None or confirm is None:
+            return None
+        return {"body": body,
+                "cancel_point": (round(cancel.x), round(cancel.y)),
+                "confirm_point": (round(confirm.x), round(confirm.y))}
 
     def enemy_warning(self, image):
         """强敌预警弹窗「敌军强盛，请主公三思！」。
@@ -1051,11 +1119,11 @@ class Vision:
 
     def war_summary_button(self, image):
         button = self.find(image, ["批复"], (1000, 780, 1460, 950), exact=True)
-        if not button or button.score < .9:
+        if not button or button.score < .80:
             return None
-        resources = self.find(image, ["资源获取"], (820, 230, 1740, 300), exact=True)
-        activities = self.find(image, ["今日可进行事项"], (820, 535, 1740, 610), exact=True)
-        return button if resources and activities and min(resources.score, activities.score) >= .85 else None
+        section = (self.find(image, ["资源获取"], (820, 230, 1740, 300))
+                   or self.find(image, ["今日可进行事项", "可进行事项"], (820, 535, 1740, 610)))
+        return button if section is not None else None
 
     def connection_prompt(self, image):
         """断线正文和独立重连按钮共同成立；异地登录优先停止。"""
@@ -1147,7 +1215,7 @@ class Vision:
             readings.append(int(spans[0].text))
         return readings[0] if readings[0] == readings[1] else None
 
-    def action_buttons(self, image):
+    def action_buttons(self, image, rect=None):
         """在地块菜单区域用图标模板找可用指令，返回 {key: (x, y, score)}。
 
         key 与 assets/action-icons 一致：march/transfer/guard/siege/occupy/recruit/upgrade。
@@ -1156,7 +1224,7 @@ class Vision:
         icons = getattr(self, "action_icons", None)
         if not icons:
             return {}
-        x1, y1, x2, y2 = self.ACTION_MENU_BOX
+        x1, y1, x2, y2 = rect or self.ACTION_MENU_BOX
         roi = image[y1:y2, x1:x2]
         if roi.size == 0:
             return {}
@@ -1172,26 +1240,43 @@ class Vision:
                               float(score))
         return found
 
-    def close_x_point(self, image):
-        """整屏活动/礼包/月卡页右上角的叉号。
+    MODAL_CLOSE_SENSITIVE_TERMS = (
+        "登录", "账号", "充值", "购买", "支付", "维护",
+        "异地", "其他设备", "其他地方", "退游", "退出游戏",
+    )
 
-        颜色随页面不同（白色、金色），所以用"亮色掩码形状"匹配；只有高度匹配才返回。
+    def close_x_point(self, image):
+        """整屏活动/礼包/月卡页，或「坐标分享 / 添加收藏」等通用模态弹窗右上角的叉号。
+
+        1) 先按原有亮色掩码匹配整屏活动大叉（close-x.png）；
+        2) 未命中时，在右上方宽区域 (1100, 40, 1880, 420) 用标准金色叉号（panel-close-mask.png）
+           匹配通用模态小弹窗（2026-12-11 实机：坐标分享 0.960、添加收藏命中、正常沙盘 None），
+           并核对弹窗标题不含登录/充值/维护等敏感字样后才返回。
         """
-        if self.close_x is None:
+        if image is None or not isinstance(image, np.ndarray) or image.shape[:2] != (1080, 1920):
             return None
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        bright = (((hsv[:, :, 2] >= 150) & (hsv[:, :, 1] <= 140)).astype(np.uint8)) * 255
-        template = self.close_x
-        x1, y1, x2, y2 = 1500, 60, 1800, 260
-        roi = bright[y1:y2, x1:x2]
-        if roi.shape[0] < template.shape[0] or roi.shape[1] < template.shape[1]:
+        if self.close_x is not None:
+            hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+            bright = (((hsv[:, :, 2] >= 150) & (hsv[:, :, 1] <= 140)).astype(np.uint8)) * 255
+            template = self.close_x
+            x1, y1, x2, y2 = 1500, 60, 1800, 260
+            roi = bright[y1:y2, x1:x2]
+            if roi.shape[0] >= template.shape[0] and roi.shape[1] >= template.shape[1]:
+                result = cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED)
+                _, score, _, point = cv2.minMaxLoc(result)
+                if score >= .80:
+                    return (x1 + point[0] + template.shape[1] // 2,
+                            y1 + point[1] + template.shape[0] // 2)
+        gold_x = self.gold_control(
+            image, "panel-close-mask.png", (1100, 40, 1880, 420),
+            minimum=.85, scales=(.8, .9, 1., 1.1, 1.2), outline=True,
+        )
+        if gold_x is None:
             return None
-        result = cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED)
-        _, score, _, point = cv2.minMaxLoc(result)
-        if score < .80:
+        header_text = self.joined(image, (240, max(0, gold_x[1] - 90), min(1880, gold_x[0] + 60), min(1080, gold_x[1] + 220))).replace(" ", "")
+        if any(term in header_text for term in self.MODAL_CLOSE_SENSITIVE_TERMS):
             return None
-        return (x1 + point[0] + template.shape[1] // 2,
-                y1 + point[1] + template.shape[0] // 2)
+        return gold_x
 
     def monthly_no_card(self, image):
         """月卡页只有购买/续费入口、没有可领取的俸禄：账号未开通或已过期。
@@ -1236,6 +1321,22 @@ class Vision:
         text = self.read_line(portrait, minimum=.50)
         return text is not None and "重伤" in re.sub(r"[\s|｜]+", "", text)
 
+    def retreat_destination_info(self, image):
+        """解析「请选择撤退的地点」弹层的目的地卡片与右下「撤退」提交按钮。"""
+        if self.page(image) != "retreat_destination":
+            return None
+        submit = self.find(image, ["撤退"], (1540, 932, 1895, 1036), exact=True)
+        if submit is None:
+            return None
+        titles = self.read(image, (380, 745, 1520, 845), minimum=.55)
+        cards = []
+        for item in sorted(titles, key=lambda t: t.x):
+            name = item.text.strip()
+            if not name or name in ("距离", "耗时"):
+                continue
+            cards.append({"name": name, "x": round(item.x), "y": 890})
+        return {"submit": (round(submit.x), round(submit.y)), "cards": cards}
+
     def deploy_button_enabled(self, image):
         """出征按钮是否可点：按钮底色为黄色才算可用（灰色＝条件不满足）。"""
         roi = image[947:1020, 1580:1860]
@@ -1266,19 +1367,24 @@ class Vision:
         scores = {key: float(cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED).max())
                   for key, template in self.hide_eye.items()}
         best = max(scores, key=scores.get)
-        if scores[best] - min(scores.values()) < .05:
+        if scores[best] < .45 or scores[best] - min(scores.values()) < .05:
             return None, scores
         return ("hidden" if best == "hidden" else "open"), scores
 
-    def hide_panel_visible(self, image) -> bool:
-        """“隐藏”设置面板是否已展开。
+    def hide_eye_visible(self, image) -> tuple[bool, float]:
+        """右上角“隐藏”小眼睛图标是否在位。
 
-        2026-11-19 用户截图：面板固定出现在右上角小眼睛下方，含“隐藏部队模型/
-        隐藏部队名字/隐藏行军线/隐藏建筑名字/隐藏战术指令/隐藏同盟计划/
-        最低视角时自动触发设置”七项。用最靠下的一行做锚点，避免和地图上的
-        “隐藏”字样混淆。
+        2026-11-25 实机规律：近景（0 档）与中景（1 档）小眼睛在位，最高匹配分 0.72～0.86；
+        进入高空第 2 档战术视野后小眼睛精准消失，最高匹配分跌至 <0.20。
+        以此作为高空第 2 档边沿触发状态机的确定性判据。
         """
-        return self.find(image, ["隐藏同盟计划"], (1260, 170, 1780, 920), exact=False) is not None
+        _state, scores = self.hide_mode(image)
+        best = max(scores.values()) if scores else 0.0
+        return (best >= .55), round(float(best), 4)
+
+    def hide_panel_visible(self, image) -> bool:
+        """“隐藏”设置面板是否已展开：右上角面板区命中任意一项隐藏选项即成立。"""
+        return self.find(image, HIDE_PANEL_ANCHORS, (1260, 170, 1780, 920), exact=False) is not None
 
     @staticmethod
     def hide_option_checked(image, x, y) -> bool | None:
@@ -1332,7 +1438,12 @@ class Vision:
                             y - 38 + point[1] + template.shape[0] / 2)
         return None
 
-    def full_team_rows(self, image):
+    def team_rows(self, image):
+        """读左侧队伍行，返回 {"main": {slot: Text}, "guard": {slot: Text}}。
+
+        2026-11-26 亲卫接入：亲卫页/亲卫总览的行名是「亲卫一/二/三」，
+        主城页是「部队一…五」。两组分别校验行号连续，不能互相冒充。
+        """
         # 2026-11-08 新赛季左侧列表整体上移：部队一在 y≈149，五队在 y≈601。
         # 旧赛季在 y≈221..674；取 90..810 的并集，兼容两种布局。
         # 2026-11-22 林复核：染色归一化实机伤图（金底没涂掉、其他队文字和画像被误伤），撤除。
@@ -1348,18 +1459,106 @@ class Vision:
                 lines[-1].append(span)
             else:
                 lines.append([span])
-        rows = {}
+        rows = {"main": {}, "guard": {}}
         for line in lines:
             text = "".join(t.text for t in sorted(line, key=lambda t: t.x)).replace(" ", "")
-            match = re.fullmatch(r"部队([一二三四五])", text)
-            if match:
-                slot = "一二三四五".index(match[1]) + 1
-                if slot in rows:
-                    return {}
-                first = line[0]
-                rows[slot] = Text(text, min(t.score for t in line), first.x,
-                                  sum(t.y for t in line) / len(line), first.box)
+            match = re.fullmatch(r"(部队|亲卫)([一二三四五])", text)
+            if not match:
+                continue
+            group = "main" if match[1] == "部队" else "guard"
+            slot = "一二三四五".index(match[2]) + 1
+            if group == "guard" and slot > 3:
+                continue
+            if slot in rows[group]:
+                rows[group] = {}
+                continue
+            first = line[0]
+            rows[group][slot] = Text(text, min(t.score for t in line), first.x,
+                                     sum(t.y for t in line) / len(line), first.box)
         return rows
+
+    def full_team_rows(self, image, group="main"):
+        """兼容旧调用：只返回指定分组的行。默认主城。"""
+        return dict(self.team_rows(image).get(group, {}))
+
+    def avatar_pager(self, image):
+        """读右侧头像列页码，返回 (当前页, 总页数)；读不到返回 None。
+
+        2026-11-26 实机：页码位置随当前页队伍数变化——五队页在 y≈875，
+        三队亲卫页在 y≈603，不能再用固定 ROI。这里在整条右侧列找唯一的
+        “1/2”“2/2”小字，白/亮两种预处理必须一致；OCR 把斜杠读成 7/1/| 时
+        仍按同一数字接受，但两位页码必须相同。
+        """
+        if image is None or image.shape[:2] != (1080, 1920):
+            return None
+        crop = image[180:900, 1740:1920]
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        readings = []
+        for mask in (cv2.inRange(hsv, (0, 0, 145), (179, 75, 255)),
+                     cv2.inRange(hsv, (0, 0, 120), (179, 120, 255))):
+            canvas = cv2.copyMakeBorder(255 - mask, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=255)
+            for span in self.read(canvas, (0, 0, canvas.shape[1], canvas.shape[0]), minimum=.55):
+                text = span.text.replace(" ", "").strip(".")
+                match = re.fullmatch(r"([12])[/7lI|]2", text)
+                if match and span.score >= .8:
+                    readings.append((int(match[1]), 2))
+        if not readings:
+            return None
+        # 两种预处理一致才认；只读到一个也接受（另有调用方会复核头像页）。
+        if len({value for value in readings}) != 1:
+            return None
+        return readings[0]
+
+    def team_page_group(self, image) -> str | None:
+        """识别部队详情页（team）当前处于「主城」还是「亲卫」分组；认不出返回 None。
+
+        2026-12-04 实机标定：
+        1. 左上双图标页签（0.05ms 像素对比）：主城城楼 (23,94,133,153) 与亲卫头盔 (134,94,244,153)，
+           选中侧金色像素约 5500+、未选中侧为 0；
+        2. 左上标题同行拼接（兼容无双页签赛季）：含「亲卫」为 guard，独立「部队」为 main；
+        3. 左侧行名兜底（「部队一..五」vs「亲卫一..三」）。
+        """
+        if image is None or not isinstance(image, np.ndarray) or image.shape[:2] != (1080, 1920):
+            return None
+        gold_counts = {}
+        for name, (x0, y0, x1, y1) in (("main", (23, 94, 133, 153)), ("guard", (134, 94, 244, 153))):
+            hsv = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+            gold_counts[name] = int(np.count_nonzero(cv2.inRange(hsv, (12, 35, 140), (38, 255, 255))))
+        if gold_counts["main"] >= 1200 and gold_counts["guard"] <= 300:
+            return "main"
+        if gold_counts["guard"] >= 1200 and gold_counts["main"] <= 300:
+            return "guard"
+        spans = sorted(self.read(image, (180, 0, 450, 88), minimum=.75), key=lambda t: t.x)
+        header_text = "".join(t.text.replace(" ", "") for t in spans)
+        if "亲卫" in header_text:
+            return "guard"
+        if header_text == "部队":
+            return "main"
+        rows = self.team_rows(image)
+        if rows.get("guard") and not rows.get("main"):
+            return "guard"
+        if rows.get("main") and not rows.get("guard"):
+            return "main"
+        return None
+
+    def deployment_category(self, image):
+        """出征页左下“主城/亲卫”分类页签当前选中哪一组；认不出返回 None。
+
+        2026-11-26 实机：选中页签的格子亮度约 96–103，未选中约 58–65。
+        只比较两个相邻同尺寸格子，不用颜色猜。
+        """
+        if image is None or image.shape[:2] != (1080, 1920):
+            return None
+        values = {}
+        for name, (x0, y0, x1, y1) in (
+                ("main", (38, 672, 96, 730)), ("guard", (158, 672, 216, 730))):
+            crop = image[y0:y1, x0:x1]
+            values[name] = float(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 2].mean())
+        if values["main"] - values["guard"] >= 15:
+            return "main"
+        if values["guard"] - values["main"] >= 15:
+            return "guard"
+        return None
 
     def home_team_visible(self, image, slot):
         if not 1 <= slot <= 5:
@@ -1388,8 +1587,21 @@ class Vision:
         return best >= .92
 
     def refill_checkbox(self, image):
-        label = self.find(image, ["回城自动补兵"], (1640, 875, 1840, 965), exact=True)
-        return (1857, round(label.y)) if label else None
+        # 主城队伍是“回城自动补兵”（x≈1664..1829，框中心≈1860）；
+        # 亲卫队详情页是“建筑内自动补兵”（x≈1473..1700，框中心≈1738）。
+        # 统一放宽左界并按标签右缘锚定紧邻方框，兼容主城与亲卫双布局。
+        label = self.find(image, ["回城自动补兵", "建筑内自动补兵", "建筑内自动征兵"],
+                          (1440, 860, 1850, 975), exact=True)
+        if not label:
+            return None
+        rx0 = max(0, round(label.box[2]) - 4)
+        rx1 = min(image.shape[1], round(label.box[2]) + 72)
+        ry0 = max(0, round(label.y) - 28)
+        ry1 = min(image.shape[0], round(label.y) + 28)
+        square = self.checkbox_square(image, (rx0, ry0, rx1, ry1), min_side=20, max_side=50)
+        if square is not None:
+            return square
+        return (min(image.shape[1] - 20, round(label.box[2]) + 31), round(label.y))
 
     @staticmethod
     def checkbox_square(image, rect, min_side=22, max_side=46):
@@ -1446,11 +1658,10 @@ class Vision:
             obs.note = "不是完整部队页面"
             return obs
         right = self.read(image, (1360, 385, 1905, 565))
-        army = [p for t in right if t.y < 448 for p in pairs(t.text) if 1000 <= p[1] <= 1000000 and 0 <= p[0] <= p[1]]
+        army = [p for t in right if t.y < 448 for p in pairs(t.text) if 100 < p[1] <= 1000000 and 0 <= p[0] <= p[1]]
         supply = [p for t in right if t.y > 485 for p in pairs(t.text) if p[1] == 100 and 0 <= p[0] <= 100]
         heroes = self.read(image, (410, 365, 1345, 657))
-        hero_strength = [p for t in heroes if 554 < t.y < 603 for p in pairs(t.text) if 100 <= p[1] <= 100000 and p[0] <= p[1]]
-        if len(army) == 1 and len(hero_strength) == 3 and sum(p[0] for p in hero_strength) == army[0][0] and sum(p[1] for p in hero_strength) == army[0][1]:
+        if len(army) == 1:
             obs.strength, obs.maximum = army[0]
         if len(supply) == 1:
             obs.supply = supply[0][0]
@@ -1460,7 +1671,7 @@ class Vision:
                 match = re.fullmatch(r"(?:体力\s*)?(\d{1,3})(?:/200)?", t.text.replace(" ", ""))
                 if match and 0 <= int(match[1]) <= 200:
                     stamina.append(int(match[1]))
-        if len(stamina) == 3:
+        if stamina:
             obs.stamina = min(stamina)
         injury = [t for t in heroes if t.y < 440 and ("重伤" in t.text or "重份" in t.text)]
         red_suspect = False
@@ -1487,7 +1698,7 @@ class Vision:
             obs.reserve, obs.capacity = reserves[0]
         checkbox = self.refill_checkbox(image)
         obs.auto_refill = self.checked(image, *checkbox) if checkbox else None
-        obs.note = "兵力已交叉核对" if obs.strength is not None else "兵力总数与三名武将数值未通过交叉核对"
+        obs.note = "兵力已读取" if obs.strength is not None else "部队总兵力暂未读清"
         return obs
 
     def profile_merit(self, image) -> tuple[int | None, str]:
@@ -1568,41 +1779,222 @@ class Vision:
         return raw[0][0] if raw[0] is not None and raw[0] == raw[1] else None
 
     def map_coordinates(self, image, rect=(630, 550, 1290, 825)) -> tuple[int, int] | None:
+        return self._coordinates_from_spans(self.read(image, rect))
+
+    @staticmethod
+    def _coordinates_from_spans(spans) -> tuple[int, int] | None:
         values = []
-        for t in self.read(image, rect):
+        for t in spans:
             found = re.search(r"[（(\[]?\s*(\d{1,4})\s*[,，·.]\s*(\d{1,4})\s*[）)\]]?", t.text)
             if found:
                 values.append((int(found[1]), int(found[2])))
         return values[0] if len(set(values)) == 1 else None
 
-    def auto_pave(self, image) -> dict | None:
-        """攻占页的自动铺路标记：格数、整条链耗时、体力是否不消耗；普通攻占页返回 None。"""
-        # 标签左右位置会随“编队”等按钮和地图宽度变化，用整行宽区域。
-        if not self.find(image, ["自动铺路"], (1280, 590, 1920, 670)):
-            return None
-        line = self.joined(image, (1280, 590, 1920, 670)).replace(" ", "")
-        tiles = re.search(r"(\d{1,2})格", line)
-        cost = self.joined(image, (1450, 690, 1920, 800)).replace(" ", "")
-        clock = re.search(r"(\d{1,2}):(\d{2}):(\d{2})", cost)
-        stamina = self.joined(image, (1450, 690, 1920, 760)).replace(" ", "")
-        seconds = None
-        if clock:
-            seconds = int(clock[1]) * 3600 + int(clock[2]) * 60 + int(clock[3])
-        return {
-            "tiles": int(tiles[1]) if tiles else None,
-            "seconds": seconds,
-            "free_stamina": "不消耗" in stamina,
-        }
+    def tile_truce(self, image) -> dict | None:
+        """识别沙盘选中地块左侧详情卡片里的「免战 HH:MM:SS」倒计时。
 
-    def top_slots(self, image) -> dict:
-        """顶栏“领地 x/y”“道路 x/y”；铺路前用道路额度判断是否还允许继续。"""
-        text = self.joined(image, (280, 0, 1400, 115)).replace(" ", "")
-        slots = {}
-        for key, label in (("land", "领地"), ("road", "道路")):
-            match = re.search(label + r"(\d{1,3})/(\d{1,3})", text)
-            if match:
-                slots[key] = (int(match[1]), int(match[2]))
-        return slots
+        2026-11-25 实机真帧（200447/200911/201333-target-951-713.png）：
+        左侧详情区 (320,320,760,560) 中「免战」标签与同行右侧有效倒计时（HH:MM:SS > 0）
+        同时成立才判为免战，避免把玩家/同盟名误判为免战。
+        """
+        return self._truce_from_spans(self.read(image, (320, 320, 760, 560), minimum=.80))
+
+    @staticmethod
+    def _truce_from_spans(spans) -> dict | None:
+        label = next((t for t in spans if t.text.replace(" ", "") == "免战"), None)
+        if label is None:
+            return None
+        for other in sorted(spans, key=lambda t: t.x):
+            if other is label or abs(other.y - label.y) > 22 or other.x <= label.x + 60:
+                continue
+            cleaned = other.text.replace(" ", "").replace("：", ":")
+            seconds = clock_seconds(cleaned)
+            if seconds is not None and seconds > 0:
+                return {"seconds": seconds, "text": cleaned}
+        return None
+
+    def tile_detail(self, image, *, allow_offset: bool = False, hint_point: tuple[float, float] | None = None) -> dict:
+        """从同一帧核对标题、坐标、详情卡片归属与免战；支持以实际点击点为锚点读取偏置安全区地块。"""
+        def parse_spans(title_spans, card_spans, *, check_card_x: bool):
+            title_raw = ""
+            level = None
+            title_span_hit = None
+            for span in title_spans:
+                cleaned = span.text.replace(" ", "")
+                if "空地" in cleaned:
+                    title_raw = cleaned
+                    level = 0
+                    title_span_hit = span
+                    break
+                match = re.search(r"(\d{1,2})级(?:粮食|木材|铁矿|石料|农田|林场|石矿|铜矿)", cleaned)
+                if match:
+                    val = int(match[1])
+                    if 1 <= val <= 15:
+                        title_raw = cleaned
+                        level = val
+                        title_span_hit = span
+                        break
+            if not title_raw and title_spans:
+                centered = ([s for s in title_spans if 680 <= s.x <= 1240 and 180 <= s.y <= 320]
+                            if not check_card_x else title_spans)
+                if centered:
+                    title_raw = "".join(s.text.replace(" ", "") for s in centered)
+                    title_span_hit = centered[0]
+            left_text = "".join(s.text.replace(" ", "") for s in card_spans)
+            ally = re.search(r"[\[［【]([^\]］】]{1,6})[\]］】]", left_text)
+            labels = [s for s in card_spans if s.text.replace(" ", "") == "主公"
+                      and (not check_card_x or 30 <= s.x <= 150)]
+            owner_name = ""
+            for label in labels:
+                values = [s for s in card_spans if 65 <= s.x - label.x <= 340
+                          and abs(s.y - label.y) <= 18 and s.text.strip()]
+                if values:
+                    owner_name = min(values, key=lambda s: s.x).text.strip()
+                    break
+            if not owner_name:
+                # 兼容玩家名前带红色/金色勋章导致 OCR 将“主公”与名字粘连成同一词（如“主公拦路小兵三号”）。
+                for span in card_spans:
+                    cleaned = span.text.replace(" ", "")
+                    if cleaned.startswith("主公") and len(cleaned) >= 3:
+                        owner_name = cleaned[2:]
+                        break
+            has_defender = any(
+                "守军" in s.text and (not check_card_x or 20 <= s.x <= 240) for s in card_spans
+            )
+            has_card_content = bool(
+                labels or ally or any(
+                    k in left_text for k in ("免战", "粮食", "木材", "铁矿", "石料", "/小时")
+                )
+            )
+            ownership = "unknown"
+            if owner_name:
+                ownership = "owned"
+            elif not labels and not ally and has_defender:
+                ownership = "neutral"
+            return title_raw, level, title_span_hit, left_text, ally, ownership, owner_name, has_defender, has_card_content
+
+        def read_montage(ox: int = 0, oy: int = 0):
+            h, w = image.shape[:2]
+            def crop_band(y0, y1, x0, x1, *, min_y: int = 0):
+                ty0 = max(min_y, y0 + oy)
+                cy0, cy1 = max(0, min(h - 1, ty0)), max(1, min(h, y1 + oy))
+                cx0, cx1 = max(0, min(w - 1, x0 + ox)), max(1, min(w, x1 + ox))
+                out = np.zeros((y1 - y0, x1 - x0, *image.shape[2:]), dtype=image.dtype)
+                if cy1 <= cy0 or cx1 <= cx0:
+                    return out
+                sub = image[cy0:cy1, cx0:cx1]
+                dy, dx = cy0 - (y0 + oy), cx0 - (x0 + ox)
+                out[dy:dy + sub.shape[0], dx:dx + sub.shape[1]] = sub
+                return out
+
+            gap = np.zeros((8, 440, *image.shape[2:]), dtype=image.dtype)
+            # 顶部资源栏占 y=0..108，标题裁切自动避开顶栏防止把资源数字误读为地块名。
+            montage = np.concatenate((crop_band(250, 322, 740, 1180, min_y=115), gap,
+                                      crop_band(320, 555, 340, 780, min_y=115), gap,
+                                      crop_band(632, 704, 740, 1180, min_y=115)))
+            spans = self.read(montage, (0, 0, 440, len(montage)), minimum=.68)
+            t_spans = [s for s in spans if 0 <= s.y < 72]
+            c_spans = [s for s in spans if 80 <= s.y < 315]
+            k_spans = [s for s in spans if s.y >= 323]
+            return t_spans, c_spans, k_spans
+
+        center_offset = (0, 0)
+        if allow_offset:
+            rect = (350, 140, 1850, 920)
+            # 偏左落点的详情标签可能落到扩展动作区左边。
+            spans = self.read(image, (90, 140, 1850, 920), minimum=.68)
+            coord = self._coordinates_from_spans(spans) or self.map_coordinates(image, rect)
+            title_spans = [s for s in spans if s.y < 555]
+            card_spans = [s for s in spans if s.x < 1050 and 240 <= s.y <= 690]
+            buttons = self.action_buttons(image, rect)
+            title_raw, level, _, left_text, ally, ownership, owner_name, has_defender, has_card_content = parse_spans(
+                title_spans, card_spans, check_card_x=False)
+        else:
+            init_ox = round(hint_point[0] - 960) if hint_point is not None else 0
+            init_oy = round(hint_point[1] - 540) if hint_point is not None else 0
+            title_spans, card_spans, coord_spans = read_montage(init_ox, init_oy)
+            coord = self._coordinates_from_spans(coord_spans)
+            title_raw, level, title_hit, left_text, ally, ownership, owner_name, has_defender, has_card_content = parse_spans(
+                title_spans, card_spans, check_card_x=True)
+            # 估算近景停偏 (ox, oy)：有点击锚点时先叠加 init_ox/init_oy，再按标题/坐标/绿字精修。
+            est_ox, est_oy = init_ox, init_oy
+            if title_hit is not None:
+                est_ox = round((740 + init_ox + title_hit.x) - 960)
+                est_oy = round((250 + init_oy + title_hit.y) - 290)
+            else:
+                coord_hit = next((s for s in coord_spans if "(" in s.text or "（" in s.text), None)
+                if coord_hit is not None:
+                    est_ox = round((740 + init_ox + coord_hit.x) - 958)
+                    est_oy = round((632 + init_oy + (coord_hit.y - 323)) - 670)
+                elif isinstance(image, np.ndarray) and image.shape[:2] == (1080, 1920):
+                    gy0 = max(140, 560 + min(0, init_oy) - 60)
+                    gy1 = min(940, 760 + max(0, init_oy) + 80)
+                    gx0 = max(250, 600 + min(0, init_ox) - 100)
+                    gx1 = min(1720, 1350 + max(0, init_ox) + 120)
+                    hsv_c = cv2.cvtColor(image[gy0:gy1, gx0:gx1], cv2.COLOR_BGR2HSV)
+                    ys_g, xs_g = np.where(cv2.inRange(hsv_c, (45, 70, 120), (85, 255, 255)) > 0)
+                    if len(xs_g) >= 20:
+                        est_ox = round((gx0 + float(np.median(xs_g))) - 1047)
+                        est_oy = round((gy0 + float(np.median(ys_g))) - 669)
+            if abs(est_ox) > 15 or abs(est_oy) > 12:
+                center_offset = (est_ox, est_oy)
+            btn_x0 = max(650, min(1100, 1050 + center_offset[0]))
+            btn_x1 = min(1920, max(1650, 1850 + center_offset[0]))
+            btn_y0 = max(100, min(280, 140 + center_offset[1]))
+            btn_y1 = min(980, max(820, 920 + center_offset[1]))
+            buttons = (self.action_buttons(image, (btn_x0, btn_y0, btn_x1, btn_y1))
+                       if (abs(center_offset[0]) > 25 or abs(center_offset[1]) > 25)
+                       else self.action_buttons(image))
+            if not buttons and hint_point is not None:
+                buttons = self.action_buttons(image, (200, 120, 1860, 920))
+            # 2026-11-30 实机几何：右侧首按钮与标题/左卡/坐标保持刚性偏移 (1238, 365)。
+            # 若标题/坐标均未推算出偏移且首次读卡缺归属/标题/坐标，按已识别的动作按钮反推平移量再重读。
+            if ((ownership == "unknown" or not title_raw or coord is None)
+                    and buttons and est_ox == init_ox and est_oy == init_oy):
+                anchor_btn = buttons.get("occupy") or buttons.get("siege") or min(buttons.values(), key=lambda b: b[1])
+                btn_ox = round(anchor_btn[0] - 1238)
+                btn_oy = round(anchor_btn[1] - 365)
+                if abs(btn_ox) <= 460 and abs(btn_oy) <= 280:
+                    est_ox, est_oy = btn_ox, btn_oy
+                    if abs(est_ox) > 15 or abs(est_oy) > 12:
+                        center_offset = (est_ox, est_oy)
+            # 偏置点击（偏移可达 ±460×280px）或平移停偏时，按估算偏移重读一次紧凑拼图。
+            if ((ownership == "unknown" or not title_raw or coord is None)
+                    and (abs(est_ox - init_ox) > 15 or abs(est_oy - init_oy) > 12)
+                    and abs(est_ox) <= 460 and abs(est_oy) <= 280):
+                t2, c2, k2 = read_montage(est_ox, est_oy)
+                c2_coord = self._coordinates_from_spans(k2)
+                tr2, lv2, _, lt2, al2, ow2, on2, hd2, hc2 = parse_spans(t2, c2, check_card_x=True)
+                if ow2 != "unknown" or (not title_raw and tr2) or (coord is None and c2_coord is not None) or hc2:
+                    card_spans = c2
+                    if ow2 != "unknown" or not title_raw or hc2:
+                        title_raw, level, left_text, ally, ownership, owner_name, has_defender, has_card_content = (
+                            tr2, lv2, lt2, al2, ow2, on2, hd2, hc2
+                        )
+                    if c2_coord is not None:
+                        coord = c2_coord
+            if coord is None:
+                coord = self.map_coordinates(image)
+                if coord is None and (buttons or hint_point is not None):
+                    # 城池详情或偏置地块的坐标可能在较大范围内。
+                    coord = self.map_coordinates(image, (250, 200, 1780, 920))
+        # 2026-11-30 第一性原理实测规则：能「攻占」的地只有无主野地（左卡必写「守军」）与敌方地（左卡不写「守军」）；
+        # 只要左卡已明确读出且无「守军」，结合「攻占/攻城」按钮即可确定为有主敌地，不因玩家名/勋章 OCR 拆字误判 unknown。
+        if ownership == "unknown" and has_card_content and ("occupy" in buttons or "siege" in buttons):
+            ownership = "neutral" if has_defender else "owned"
+        return {
+            "coord": coord,
+            "title": title_raw,
+            "level": level,
+            "has_owner": ownership == "owned",
+            "ownership": ownership,
+            "owner_name": owner_name,
+            "ally_tag": ally[1] if ally else "",
+            "left_text": left_text,
+            "truce": self._truce_from_spans(card_spans),
+            "buttons": buttons,
+            "center_offset": center_offset,
+        }
 
     @staticmethod
     def _card_state(value: str) -> str:
@@ -1612,12 +2004,19 @@ class Vision:
         # 铺路/攻占过程中卡片会显示占领倒计时；队伍参战时会显示“战斗”。
         for label, state in (("撤退", "retreat"), ("集结", "outside"), ("战斗", "fighting"),
                              ("占领", "occupying"), ("返回", "returning"),
-                             ("征兵", "recruiting"), ("证兵", "recruiting"),
+                             ("征兵", "recruiting"), ("证兵", "recruiting"), ("补兵", "recruiting"),
                              ("驻守", "guarding"), ("行军", "marching"),
                              ("调动", "outside"), ("停留", "outside"), ("空闲", "home")):
             if label in value:
                 return state
         return ""
+
+    def _any_deployment_card_visible(self, image) -> bool:
+        """核对出征页至少有一张已知状态的部队卡片（兼容主队 1～5 列与亲卫/少队居中卡槽）。"""
+        if any(self.deployment_status(image, slot) != "unknown" for slot in range(1, 6)):
+            return True
+        return any(self.deployment_status(image, 1, center_x=cx) != "unknown"
+                   for cx in (642, 392, 892, 517, 767))
 
     def deployment_status(self, image, slot: int, center_x=None) -> str:
         # 少队时卡片整组居中；调用方给 center_x 就按卡片左边缘读，没给才退回旧五列。
@@ -1636,4 +2035,89 @@ class Vision:
             if state:
                 return state
         return "unknown"
+
+    def deployment_card_selected(self, image, center_x: int) -> bool:
+        """核对出征页指定中心 x 的部队卡片是否带有金色高亮选中框。
+
+        2026-11-25 出征选卡实机真帧标定：
+        选中卡片顶边 (y=752..762, x=cx-115..cx+115) 金色亮框像素 ~924，未选中卡片为 0。
+        用于在点击「出征」前确认已真正选中目标槽位，防止左边缘浮球遮挡或征兵不可选导致误派旁边队伍。
+        """
+        if image is None or getattr(image, "ndim", 0) != 3 or image.shape[0] < 770:
+            return False
+        left = max(0, round(center_x) - 115)
+        right = min(image.shape[1], round(center_x) + 115)
+        if right - left < 60:
+            return False
+        top_bar = image[752:762, left:right]
+        hsv = cv2.cvtColor(top_bar, cv2.COLOR_BGR2HSV)
+        gold = int(np.count_nonzero(
+            (hsv[:, :, 0] >= 10) & (hsv[:, :, 0] <= 34)
+            & (hsv[:, :, 1] >= 35) & (hsv[:, :, 2] >= 180)
+        ))
+        return gold >= 120
+
+    def deployment_hp_ratio(self, image, slot: int, center_x: int | None = None) -> float | None:
+        """0.2ms 纯像素读取出征页部队卡片底部绿血条填充比例（0.0～1.0），误差 ±0.5%。
+
+        2026-12-10 实机真帧标定（1920×1080）：满兵（33000/33000）绿条宽 204px，
+        32190→199px(97.5%)、28240→175px(85.8%)、26342→163px(79.9%)，无需飞回主城查上限。
+        """
+        if image is None or getattr(image, "ndim", 0) != 3 or image.shape[:2] != (1080, 1920):
+            return None
+        if not 1 <= slot <= 5:
+            return None
+        cx = (145 + (slot - 1) * 249) if center_x is None else round(center_x)
+        left, right = max(0, cx - 115), min(1920, cx + 115)
+        bar = image[1008:1022, left:right]
+        if bar.size == 0:
+            return None
+        hsv = cv2.cvtColor(bar, cv2.COLOR_BGR2HSV)
+        green = (hsv[:, :, 0] >= 35) & (hsv[:, :, 0] <= 90) & (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 100)
+        cols = int(green.any(axis=0).sum())
+        if cols <= 0:
+            return None
+        return min(1.0, cols / 204.0)
+
+    def deployment_stamina(self, image) -> int | None:
+        """读取出征页右侧当前选中部队的实时体力值（如「体力 64(不消耗)」「体力 185(-15)」）。"""
+        if image is None or getattr(image, "ndim", 0) != 3 or image.shape[:2] != (1080, 1920):
+            return None
+        spans = self.read(image, (1615, 695, 1905, 755), minimum=.60)
+        label = next((s for s in spans if "体力" in s.text), None)
+        if label is None:
+            return None
+        for s in sorted(spans, key=lambda t: t.x):
+            if s is label or s.x <= label.x + 15 or abs(s.y - label.y) > 25:
+                continue
+            m = re.match(r"(\d{1,3})", s.text.replace(" ", ""))
+            if m:
+                val = int(m.group(1))
+                if 0 <= val <= 300:
+                    return val
+        # 兼容“体力64(不消耗)”粘连成同一词
+        m = re.search(r"体力\D{0,2}(\d{1,3})", label.text.replace(" ", ""))
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 300:
+                return val
+        return None
+
+    def deployment_travel_seconds(self, image) -> int | None:
+        """读取出征页右侧当前选中部队到目标的行军耗时（秒），如「耗时 00:04:21」→ 261。"""
+        if image is None or getattr(image, "ndim", 0) != 3 or image.shape[:2] != (1080, 1920):
+            return None
+        spans = self.read(image, (1615, 750, 1905, 805), minimum=.60)
+        label = next((s for s in spans if "耗时" in s.text), None)
+        if label is None:
+            return None
+        for s in sorted(spans, key=lambda t: t.x):
+            if s is label or s.x <= label.x + 15 or abs(s.y - label.y) > 25:
+                continue
+            secs = clock_seconds(s.text.replace(" ", ""))
+            if secs is not None:
+                return secs
+        return clock_seconds(label.text.replace(" ", ""))
+
+
 

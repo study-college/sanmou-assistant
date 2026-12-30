@@ -65,9 +65,15 @@ def audit_release(stage: Path, mapping: dict):
                            + json.dumps(audit.issues, ensure_ascii=False))
 
 
-def copy_file(source, destination):
+def copy_file(source, destination, anonymize=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
+    if source.suffix.lower() in TEXT_SUFFIXES:
+        text = source.read_text(encoding="utf-8-sig")
+        for original, anonymous in (anonymize or {}).items():
+            text = text.replace(original, anonymous)
+        text_file(destination, text, powershell=(source.suffix.lower() == ".ps1"))
+    else:
+        shutil.copy2(source, destination)
 
 
 def text_file(path, value, *, powershell=False):
@@ -88,44 +94,38 @@ def assemble(app, output, anonymize=None):
     shutil.copytree(app, stage / "app")
     source = stage / "source"
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md", "SECURITY.md", "SUPPORT.md", ".gitignore", ".gitattributes"):
-        copy_file(ROOT / name, source / name)
+        copy_file(ROOT / name, source / name, anonymize)
         if name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"):
-            copy_file(ROOT / name, stage / name)
+            copy_file(ROOT / name, stage / name, anonymize)
     for path in (ROOT / "sanmou_assistant").rglob("*"):
         if path.is_file() and (path.suffix == ".py" or "assets" in path.relative_to(ROOT / "sanmou_assistant").parts[:-1] and path.suffix in (".png", ".json", ".ico")):
-            copy_file(path, source / path.relative_to(ROOT))
+            copy_file(path, source / path.relative_to(ROOT), anonymize)
     for name in ("pyproject.toml", "run_assistant.py", "requirements-runtime.txt", "requirements-build.txt", "requirements-lock.txt", "启动助手.cmd"):
-        copy_file(ROOT / name, source / name)
+        copy_file(ROOT / name, source / name, anonymize)
     for name in ("build.ps1", "setup-source.ps1", "start-source.ps1", "package_release.py", "verify_release.ps1", "render_guide.py", "audit_publication.py", "prepare_github.py"):
         path = ROOT / "scripts" / name
-        if path.suffix == ".ps1":
-            text_file(source / "scripts" / name, path.read_text(encoding="utf-8-sig"), powershell=True)
-        else:
-            copy_file(path, source / "scripts" / name)
+        copy_file(path, source / "scripts" / name, anonymize)
     fixture_tests = []
     public_tests, private_tests = select_tests(ROOT)
     for path in private_tests:
         fixture_tests.append(path.name)
     for path in public_tests:
-        public_test = path.read_text(encoding="utf-8")
-        for original, anonymous in (anonymize or {}).items():
-            public_test = public_test.replace(original, anonymous)
-        text_file(source / "tests" / path.name, public_test)
+        copy_file(path, source / "tests" / path.name, anonymize)
     for name in dict.fromkeys(("09-user-guide.md", "AGENT-GUIDE.md", "ROADMAP.md", "RELEASE-0.8.1.md", f"RELEASE-{__version__}.md")):
-        copy_file(ROOT / "docs" / name, source / "docs" / name)
+        copy_file(ROOT / "docs" / name, source / "docs" / name, anonymize)
         public_name = "使用说明.md" if name == "09-user-guide.md" else name
-        copy_file(ROOT / "docs" / name, stage / "docs" / public_name)
+        copy_file(ROOT / "docs" / name, stage / "docs" / public_name, anonymize)
         if name == "09-user-guide.md":
-            copy_file(ROOT / "docs" / name, stage / "docs" / name)
+            copy_file(ROOT / "docs" / name, stage / "docs" / name, anonymize)
         if name in ("09-user-guide.md", "AGENT-GUIDE.md"):
-            copy_file(ROOT / "docs" / name, stage / "app" / ("使用说明.md" if name == "09-user-guide.md" else name))
-    copy_file(ROOT / "docs" / "AGENT-GUIDE.md", source / "AGENTS.md")
-    copy_file(ROOT / "README.md", source / "README.md")
+            copy_file(ROOT / "docs" / name, stage / "app" / ("使用说明.md" if name == "09-user-guide.md" else name), anonymize)
+    copy_file(ROOT / "docs" / "AGENT-GUIDE.md", source / "AGENTS.md", anonymize)
+    copy_file(ROOT / "README.md", source / "README.md", anonymize)
     for path in (ROOT / ".github").rglob("*"):
         if path.is_file() and path.suffix in (".yml", ".md"):
-            copy_file(path, source / path.relative_to(ROOT))
+            copy_file(path, source / path.relative_to(ROOT), anonymize)
     for path in (ROOT / "docs/assets").glob("*.svg"):
-        copy_file(path, source / path.relative_to(ROOT))
+        copy_file(path, source / path.relative_to(ROOT), anonymize)
     text_file(stage / "校验完整性.ps1", (ROOT / "scripts" / "verify_release.ps1").read_text(encoding="utf-8-sig"), powershell=True)
     commands = {
         "启动助手.cmd": 'start "" "%~dp0app\\SanmouAssistant.exe" --data-dir "%~dp0data"\n',
@@ -143,7 +143,7 @@ def assemble(app, output, anonymize=None):
             copy_file(asset, stage / "docs" / "guide-assets" / asset.name)
     sys.path.insert(0, str(ROOT / "scripts"))
     from render_guide import write_guides
-    write_guides(stage, ROOT, __version__)
+    write_guides(stage, source, __version__)
     text_file(stage / "请先阅读.txt", "三谋助手 " + __version__ + " Windows x64完整分发包\n\n先完整解压，然后双击 启动助手.cmd。无需Python或AI。\n首次使用请打开 先读我.html，按步骤设置自己的MuMu、实例ID、渠道、账号和主城。\nAI请先读 docs/AGENT-GUIDE.md。源码环境首次安装需Python3.11–3.12 x64及网络。\n没有携带作者账号配置、数据库或截图。首次运行创建自己的data。\n停止和退出不撤军、不关闭模拟器。\n")
     license_root = stage / "licenses"
     runtime_packages = ("PySide6", "PySide6_Addons", "PySide6_Essentials", "shiboken6", "rapidocr-onnxruntime", "onnxruntime", "numpy", "opencv-python", "Pillow", "Shapely", "pyclipper", "PyYAML", "six", "tqdm", "coloredlogs", "humanfriendly", "flatbuffers", "protobuf", "packaging", "sympy", "mpmath", "pyreadline3", "pyinstaller", "pyinstaller-hooks-contrib")

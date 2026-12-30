@@ -195,7 +195,7 @@ def test_line_wait_states_never_fly_camera_without_cache(tmp_path, marker_state)
     profile = Profile(teams=[policy], line_targets=[Point(name="空地", x=310, y=216, actions=["march"])])
     worker = Worker(profile, tmp_path, command="run", dry_run=False)
     worker.journal = _FakeJournal()
-    game = _LineWorkerGame(hud={1: {"state": marker_state, "label": marker_state, "confidence": 0.99}})
+    game = _LineWorkerGame(hud={"main:1": {"state": marker_state, "label": marker_state, "confidence": 0.99}})
     worker.process_line(game)
     assert game.scanned == 0, f"角标 {marker_state} 只需等待，不应飞镜头读队"
     assert game.dispatched == []
@@ -219,7 +219,7 @@ def test_line_home_transition_reads_once_not_twice(tmp_path):
     home_obs = Observation("main:1", state="home", marker_state="idle",
                            strength=33000, maximum=33000, wounded=False, note="兵力已交叉核对")
     game = _LineWorkerGame(
-        hud={1: {"state": "idle", "label": "空闲", "confidence": 0.99}},
+        hud={"main:1": {"state": "idle", "label": "空闲", "confidence": 0.99}},
         scan_obs=home_obs,
     )
     worker.process_line(game)
@@ -238,7 +238,7 @@ def test_line_outside_ready_skips_camera_fly_when_max_known(tmp_path):
     worker.journal = _FakeJournal()
     worker.line_max_strength["main:2"] = 33000  # 已知上限，line_snapshot 为空
     game = _LineWorkerGame(
-        hud={2: {"state": "transfer_stay", "label": "调动停留", "confidence": 0.99}},
+        hud={"main:2": {"state": "transfer_stay", "label": "调动停留", "confidence": 0.99}},
     )
     worker.process_line(game)
     assert game.scanned == 0, "城外可派且已知上限时应直奔目标出征页，不飞镜头破坏目标视角"
@@ -282,7 +282,7 @@ def test_pave_wait_states_skip_camera_fly_via_hud(tmp_path):
             pass
 
     worker.journal = _PaveJournal()
-    game = _LineWorkerGame(hud={1: {"state": "march", "label": "行军", "confidence": 0.99}})
+    game = _LineWorkerGame(hud={"main:1": {"state": "march", "label": "行军", "confidence": 0.99}})
     worker.process_pave(game)
     assert game.scanned == 0, "铺路行军途中不应飞镜头定位"
     worker.deleteLater()

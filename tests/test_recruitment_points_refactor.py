@@ -139,11 +139,15 @@ def test_line_backups_never_require_line_targets_or_block_merit():
 
 
 def test_bad_line_backup_key_rejected():
-    data = Profile(account="测试", main_city=Point(x=100, y=200),
-                   line_backups={"guard:1": Point(name="x", x=9, y=9)}).to_dict()
+    # 2026-11-26：亲卫与主城同级，guard:1 是合法拉线队。
+    profile = Profile(account="测试", main_city=Point(x=100, y=200),
+                      line_backups={"guard:1": Point(name="x", x=9, y=9)})
+    assert not any("拉线征兵点" in error for error in profile.validate())
+    data = profile.to_dict()
+    data["line_backups"] = {"main:9": {"name": "x", "x": 9, "y": 9}}
     with pytest.raises(ValueError, match="拉线征兵点"):
         Profile.from_dict(data)
-    data["line_backups"] = {"main:9": {"name": "x", "x": 9, "y": 9}}
+    data["line_backups"] = {"guard:4": {"name": "x", "x": 9, "y": 9}}
     with pytest.raises(ValueError, match="拉线征兵点"):
         Profile.from_dict(data)
 

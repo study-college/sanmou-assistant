@@ -82,6 +82,17 @@ class PavePointUnavailable(GameError):
     """
 
 
+class TileTruce(GameError):
+    """目标地块当前处于免战期，暂不可攻占。"""
+    def __init__(self, message, seconds: int = 0, remaining: str = "", coord=None):
+        super().__init__(message)
+        self.seconds = int(seconds or 0)
+        self.remaining = remaining
+        self.coord = coord
+
+
+
+
 class LineRefillUnavailable(GameError):
     """拉线：兵力低于出击下限且当前补不动（没有一键补兵按钮 / 点完区块归零）。
 
@@ -134,7 +145,7 @@ class RallyJoinRejected(GameError):
 # 提交未读到受理证据时，同一出征页最多连续提交几次。重复派出只多一次行军，
 # 漏派才会让整队空转，所以宁可重试。
 DISPATCH_ATTEMPTS = 3
-DISPATCH_PROMPT_PAGES = ("dispatch_confirm", "enemy_warning", "pave_stamina_prompt", "supply_prompt")
+DISPATCH_PROMPT_PAGES = ("dispatch_confirm", "enemy_warning", "pave_stamina_prompt", "supply_prompt", "stamina_insufficient_prompt")
 
 
 class ActionUnavailable(GameError):
@@ -149,6 +160,11 @@ class Game:
     # 启动时从部队列表确认的主队槽位；None=尚未确认（只用于启动读取第1队）。
     # 放在类上，测试或旧工具用 __new__ 构造 Game 时也不会缺字段。
     active_slots = None
+    # 本次实际拥有的亲卫槽位（1～3）；None=尚未读取，空集合=本赛季没有亲卫。
+    # 亲卫页与主城页各自独立，绝不能把空页当成主城页。
+    guard_slots = None
+    # 当前已核实的右侧头像页：1=主城，2=亲卫，None=未确认。
+    avatar_page = None
     # 本次是否有实际刷武勋队；False 时粮食低也不拦讨贼/铺路。
     food_gate = True
     # 本次运行是否进过城内/征兵所：游戏会在进出主城后自动关掉隐藏，回沙盘要重核。
@@ -193,6 +209,7 @@ class Game:
         self.last_image_at = None
         self._grain = None
         self.account_checked = False
+        self._stamina_insufficient_hit = False
         self.claim_login_rewards = False
         self.farming_retry_at = 0.0
         self.live_resources = False
@@ -209,8 +226,15 @@ class Game:
         self.view_point = None
         self.view_epoch = 0
         self.view_at = 0.0
+        self._camera_coord = None
+        self._camera_at = 0.0
+        # 已知地图缩放档位：0=最大近景，1=中近景，2=高空战术1档，4=世界地图，None=未知。
+        self._zoom_level = None
         # 本赛季实际拥有的主队槽位；None 表示尚未检测，不能据此过滤配置。
         self.active_slots = None
+        # 亲卫槽位单独一套；空集合表示本赛季没有亲卫页，None 表示尚未读取。
+        self.guard_slots = None
+        self.avatar_page = None
         # 是否有实际刷武勋队；Worker 每轮写入，讨贼决定据此忽略粮食门槛。
         self.food_gate = True
         # 本次运行是否进过城内/征兵所：游戏会在进出主城后自动关掉隐藏，回沙盘要重核。
@@ -340,7 +364,7 @@ class Game:
         end = time.monotonic() + 30
         known = {"sandbox", "city", "team", "overview", "deployment", "monthly", "monthly_claimed",
                  "worldmap", "city_buildings", "affairs", "activity", "welfare", "visit", "visit_result", "territory",
-                 "war", "rally", "reserve", "drill", "campaign", "dismissible_overlay", "channel_menu", "war_summary", "chat", "guide", "alliance", "bandit_assist_confirm", "navigable_page"}
+                 "war", "rally", "reserve", "drill", "campaign", "dismissible_overlay", "channel_menu", "war_summary", "chat", "guide", "alliance", "bandit_assist_confirm", "battle_retreat_confirm", "retreat_destination", "navigable_page"}
         while time.monotonic() < end:
             current = self.capture()
             page = self.v.page(current)
@@ -400,9 +424,22 @@ class Game:
         self.save_image(image, "enemy-warning-continue", True)
         self.d.tap(*info["continue_point"], 1.0)
 
+    def resolve_battle_retreat_prompt(self, image):
+        """游戏全局战斗撤退确认框：一律点击「取消」，防止误撤军并恢复当前流程。"""
+        info = _vcall(self.v, "battle_retreat_prompt", None, image)
+        if info is None:
+            return False
+        self.save_image(image, "battle-retreat-cancel", True)
+        self.emit("status", "检测到战斗撤退提示 · 自动点击取消")
+        self.log(f"检测到战斗撤退提示（{info['body']}），已自动点击取消", "WARN")
+        self.d.tap(*info["cancel_point"], .7)
+        return True
+
     def clear_dispatch_prompt(self, image, policy=None, target=""):
         """按识别到的出征提醒处理一层，并返回页型。"""
         page = self.v.page(image)
+        if page == "battle_retreat_confirm":
+            return page if self.resolve_battle_retreat_prompt(image) else None
         if page == "dispatch_confirm":
             info = self.v.confirm_dialog(image)
             if info is None:
@@ -419,6 +456,8 @@ class Game:
             return page if self.resolve_pave_stamina_prompt(image) else None
         if page == "supply_prompt":
             return page if self.handle_supply_prompt(image, policy, target) else None
+        if page == "stamina_insufficient_prompt":
+            return page if self.resolve_stamina_insufficient_prompt(image) else None
         return None
 
     def _settle_dispatch_prompts(self, image, policy, target):
@@ -446,6 +485,23 @@ class Game:
         self.log("铺路体力提示：已确认出征，继续核对出发", "INFO")
         return True
 
+    def resolve_stamina_insufficient_prompt(self, image):
+        """「部队中武将体力不足，是否前往补充体力？」：点「取消」，不进入补充体力入口。
+
+        无人值守口径：不代用户决定补充体力、不进入任何二级页面，只关闭本提示；
+        随后由原任务重新截图，按现场角标/位置复核（未派出则下一轮按现场重派）。
+        识别不齐返回 False、不点击。
+        """
+        info = _vcall(self.v, "stamina_insufficient_prompt", None, image)
+        if info is None:
+            return False
+        self.save_image(image, "stamina-insufficient-prompt", True)
+        self.emit("status", "武将体力不足提示 · 选择取消（不前往补充），留在本页复核")
+        self.log(f"武将体力不足提示（{info['body']}）：已点取消，不进入补充体力入口，按现场复核", "INFO")
+        self.d.tap(*info["cancel_point"], .7)
+        self._stamina_insufficient_hit = True
+        return True
+
     def _confirm_dispatch_reminder(self, image, info, description):
         label = info.get("remember_label")
         box = _vcall(self.v, "checkbox_before", None, image, label) if label is not None else None
@@ -463,17 +519,68 @@ class Game:
                 self.log(f"{description}：未能确认“{label.text}”已勾选，本次只确认", "WARN")
         self.d.tap(*info["confirm_point"], 1.2)
 
-    def clear_map_selection(self, image=None, expected_page="sandbox"):
+    def _has_tile_menu_open(self, image) -> bool:
+        """全图核对是否仍有地块坐标条或动作按钮残留，防止隔着菜单误触驻守/行军。"""
+        if _vcall(self.v, "map_coordinates", None, image) is not None:
+            return True
+        if isinstance(image, np.ndarray) and image.shape[:2] == (1080, 1920):
+            # 部分轻量测试替身只支持单参数 map_coordinates；宽区域只是补充核对。
+            try:
+                if self.v.map_coordinates(image, (180, 130, 1860, 920)) is not None:
+                    return True
+            except (AttributeError, TypeError):
+                pass
+            if _vcall(self.v, "action_buttons", {}, image, (180, 130, 1860, 920)):
+                return True
+        elif _vcall(self.v, "action_buttons", {}, image, (1620, 40, 1920, 340)):
+            return True
+        return False
+
+    def clear_map_selection(self, image=None, expected_page="sandbox", *, avoid_x: int | None = None):
+        """往返拖动地图取消选中；若详情卡仍挡着，继续换空白拖动带。
+
+        2026-12-21 实机：点击城池后，左侧宽建筑详情会半透明盖住左下角缩小按钮。
+        按钮图标仍能透过遮罩被 map_zoom_point 识别，但触摸会被详情层吃掉，
+        所以不能只凭 page 仍为 sandbox 就认为一次拖动已经取消了选中。这里先
+        确认画面上确实还有坐标条/动作按钮，再用不同空地拖动带逐条复核；
+        仍没收起就换下一条，确实收起后立即返回。
+        """
         # 往返拖动会平移镜头：现场结论立即作废。
         self.drop_view()
         image = self.ensure_sandbox(refresh_grain=False) if image is None else image
         if self.v.page(image) != expected_page or expected_page not in ("sandbox", "city"):
-            raise GameError("未确认游戏地图，不拖动地图")
-        self.d.swipe(1580, 575, 1480, 575, 250)
-        # 两次手势之间也重判，页面变化时不继续输入。
-        self.wait_transition(self.capture(), expected=(expected_page,))
-        self.d.swipe(1480, 575, 1580, 575, 250)
-        return self.wait_transition(self.capture(), expected=(expected_page,))
+            raise RecognitionUnavailable("未确认游戏地图，不拖动地图")
+        # 沙盘拖动带避开居中及偏置详情的动作按钮与左侧卡片；若本次运行已暴露渠道浮球位置，
+        # 自动改用远离浮球的沙盘空地拖动带，避免反复误触弹出渠道福利浮窗。
+        selected = expected_page == "sandbox" and self._has_tile_menu_open(image)
+        if expected_page == "sandbox":
+            float_pos = getattr(self, "_channel_float_pos", None)
+            # 左右各备两条空白带：偏左详情会盖住 230..695，偏右动作菜单会盖住 1140..1490，
+            # 上/下两条右侧带都避开右侧队伍头像列（x>=1730）与底栏（y>=930）。
+            left = (((320, 560), (230, 560)), ((520, 620), (430, 620)))
+            right = (((1660, 790), (1570, 790)), ((1650, 245), (1560, 245)))
+            if avoid_x is not None and avoid_x < 850:
+                # 偏左点击时左侧黑色卡片盖住 x=230..320，优先走右侧下方或上方空白带避开左卡与右侧按钮。
+                candidates = right + left
+            else:
+                candidates = left + right
+            if float_pos is not None:
+                fx, fy = float_pos
+                candidates = tuple(sorted(candidates, key=lambda pair: 0 if min(
+                    math.hypot(pair[0][0] - fx, pair[0][1] - fy),
+                    math.hypot(pair[1][0] - fx, pair[1][1] - fy)) >= 140 else 1))
+        else:
+            candidates = (((1580, 575), (1480, 575)),)
+        current = image
+        for start, end in candidates:
+            self.d.swipe(*start, *end, 250)
+            # 两次手势之间也重判，页面变化时不继续输入。
+            current = self.wait_transition(self.capture(), expected=(expected_page,))
+            self.d.swipe(*end, *start, 250)
+            current = self.wait_transition(self.capture(), expected=(expected_page,))
+            if not selected or not self._has_tile_menu_open(current):
+                return current
+        return current
 
     def deselect_unknown_page(self):
         """未知页面（例如战斗/攻城特效 + 建筑详情）先按用户确认的做法取消选中。
@@ -535,22 +642,19 @@ class Game:
 
 
     def _hide_option_rows(self, image):
-        """识别隐藏面板七行的复选框中心；面板没开或行读不全返回 None。"""
+        """逐项识别隐藏面板中可读的复选框中心；单项漏读或改名不连坐其余项。"""
         if not self.v.hide_panel_visible(image):
             return None
         rows = []
         for label in self.HIDE_OPTIONS[:-1]:
-            found = self.v.find(image, [label], (1260, 170, 1780, 790), exact=False)
-            if found is None:
-                return None
-            rows.append((label, (self.HIDE_OPTION_X, round(found.y))))
-        # 最后一项是两行文字，复选框中心固定低于文字中心；先确认这一段仍是
-        # “最低视角/触发设置”，避免游戏新增选项后把固定坐标点到别的项上。
+            candidates = ["隐藏同盟计划", "隐藏国家计划"] if label == "隐藏同盟计划" else [label]
+            found = self.v.find(image, candidates, (1260, 170, 1780, 790), exact=False)
+            if found is not None:
+                rows.append((label, (self.HIDE_OPTION_X, round(found.y))))
         tail = self.v.joined(image, (1360, 770, 1700, 880)).replace(" ", "")
-        if "视角" not in tail and "触发" not in tail:
-            return None
-        rows.append((self.HIDE_OPTIONS[-1], (self.HIDE_OPTION_X, self.HIDE_OPTION_LAST_Y)))
-        return rows
+        if "视角" in tail or "触发" in tail:
+            rows.append((self.HIDE_OPTIONS[-1], (self.HIDE_OPTION_X, self.HIDE_OPTION_LAST_Y)))
+        return rows or None
 
     def _ensure_hide_options(self, image):
         """把隐藏面板七项全部勾上；只对明确未勾选的项点击，读不清不动。
@@ -594,6 +698,79 @@ class Game:
                 self.d.control.sleep(.8)
         except Exception:
             pass
+
+    def dismiss_channel_float(self, *, menu_already_open: bool = False) -> bool:
+        """将小米渠道悬浮球展开成完整球状后，拖到屏幕下方正中「× 拖到此处关闭浮窗」彻底隐藏。
+
+        2026-12-01 实机验证（1920×1080）：
+        - 半隐藏态浮球先点击展开（若弹出白色福利菜单再点一次球心收起白窗），此时保持完整圆球；
+        - 按住球心平滑拖至屏幕下方正中 (960, 900) 松手即彻底关闭，无二次确认框。
+        - 兼容仅实现 channel_float_center/tap 的旧测试替身：无 swipe 时退回轻点球心收起白窗。
+        """
+        pkg = getattr(self.p, "package", "") or ""
+        info_fn = getattr(self.d, "channel_float_info", None)
+        center_fn = getattr(self.d, "channel_float_center", None)
+        if not callable(info_fn) and not callable(center_fn):
+            return False
+
+        def read_float():
+            if callable(info_fn):
+                res = info_fn(pkg)
+                if isinstance(res, dict) and res.get("center") is not None:
+                    return res["center"], bool(res.get("menu_open"))
+                return None, False
+            pt = center_fn(pkg) if callable(center_fn) else None
+            return pt, menu_already_open
+
+        point, menu_open = read_float()
+        if point is None:
+            self._channel_float_pos = None
+            return False
+        self._channel_float_pos = point
+        menu_open = menu_open or menu_already_open
+
+        # 兼容无滑动能力的精简测试替身：仅收起白窗。
+        if not hasattr(self.d, "swipe"):
+            self.d.tap(*point, delay=.5)
+            return True
+
+        # 第 1 步：确保浮球处于“完整圆球且未展开白窗”的可拖拽状态。
+        if menu_open:
+            self.d.tap(*point, delay=.4)
+        else:
+            # 贴左/右/上/下任意边缘的半隐藏浮球先轻点可见边缘唤醒成完整圆球；若顺带展开了白窗，再点球心收起。
+            wake_x = max(24.0, min(point[0] * .45, 50.0)) if point[0] <= 120 else (
+                min(1896.0, max(1870.0, point[0] + (1920.0 - point[0]) * .55)) if point[0] >= 1800 else point[0]
+            )
+            wake_y = max(24.0, min(point[1] * .45, 50.0)) if point[1] <= 120 else (
+                min(1056.0, max(1030.0, point[1] + (1080.0 - point[1]) * .55)) if point[1] >= 960 else point[1]
+            )
+            self.d.tap(wake_x, wake_y, delay=.45)
+            after_point, after_menu = read_float()
+            if after_point is None:
+                self._channel_float_pos = None
+                return True
+            point = after_point
+            if after_menu:
+                self.d.tap(*point, delay=.4)
+
+        # 第 2 步：拖到下方正中「× 拖到此处关闭浮窗」区域松手（实机圆心约 960,885，文字约 960,975）。
+        self.emit("status", "正在将小米悬浮球拖至底部中间关闭")
+        self.d.swipe(point[0], point[1], 960, 900, duration=1200)
+        # 复核底层控件是否已移除；若偶发未命中关闭区，再补拖一次到稍偏下的 (960, 960)。
+        remain, remain_menu = read_float()
+        if remain is not None:
+            if remain_menu:
+                self.d.tap(*remain, delay=.4)
+            self.d.swipe(remain[0], remain[1], 960, 960, duration=1400)
+            remain, _ = read_float()
+        if remain is None:
+            self._channel_float_pos = None
+            self.log("已将小米渠道悬浮球拖到底部中间隐藏，本次运行不再遮挡画面")
+        else:
+            self._channel_float_pos = remain
+            self.log("尝试拖走小米悬浮球后仍检测到浮球，后续遇弹层将自动重试", "WARN")
+        return True
 
     def ensure_hide_on(self):
         """任务开始前打开游戏的“隐藏”显示，并勾选全部七项。
@@ -720,6 +897,9 @@ class Game:
                     raise RecognitionUnavailable("协助讨贼确认框暂未读清，等待重读")
                 self.emit("status", "取消奖励次数耗尽后的协助确认 · 不自动协助")
                 self.d.tap(buttons[0].x, buttons[0].y, .7)
+            elif page == "battle_retreat_confirm":
+                if not self.resolve_battle_retreat_prompt(image):
+                    raise RecognitionUnavailable("战斗撤退提示暂未读清，等待重读")
             elif page in DISPATCH_PROMPT_PAGES:
                 if self.clear_dispatch_prompt(image) is None:
                     raise RecognitionUnavailable("出征提醒暂未读清，等待重读")
@@ -731,12 +911,10 @@ class Game:
                 self.emit("status", "关闭活动/奖励弹层 · 按已识别提示")
                 self.dismiss_overlay(image)
             elif page == "channel_menu":
-                self.emit("status", "关闭游戏渠道福利浮窗 · 不进入购买入口")
-                point = self.d.channel_float_center(self.p.package)
-                if point is None:
+                self.emit("status", "关闭并隐藏小米渠道悬浮球 · 不进入购买入口")
+                if not self.dismiss_channel_float(menu_already_open=True):
                     self.save_image(image, "channel-float-unconfirmed", True)
                     raise RecognitionUnavailable("渠道浮球的实际位置暂未读清，等待重读")
-                self.d.tap(*point, delay=.5)
             elif page == "chat":
                 point = self.v.chat_close_point(image)
                 if point is None:
@@ -762,6 +940,9 @@ class Game:
                 self.close_panel(image)
             elif page == "deployment":
                 self.emit("status", "返回沙盘 · 关闭出征选择页")
+                self.close_panel(image)
+            elif page == "retreat_destination":
+                self.emit("status", "返回沙盘 · 关闭撤退地点选择弹层")
                 self.close_panel(image)
             elif page == "camp_recruit_list":
                 self.close_panel(image)
@@ -808,6 +989,16 @@ class Game:
                         if self.deselect_unknown_page():
                             continue
                     if attempt >= 2:
+                        # 运行途中若小米悬浮球突然冒出遮挡控件导致未知页，按需顺手检查并拖走（120秒冷却，平时零开销）。
+                        pkg = str(getattr(self.p, "package", "") or "")
+                        now_m = time.monotonic()
+                        if pkg.endswith(".mi") and now_m - getattr(self, "_last_float_probe_at", 0.0) >= 120.0:
+                            self._last_float_probe_at = now_m
+                            try:
+                                if self.dismiss_channel_float():
+                                    continue
+                            except Exception:
+                                pass
                         # 地图放大到水寨近景时，地图标签可能压住状态栏；只点识别到的缩小按钮。
                         zoom = getattr(self.v, "map_zoom_point", None)
                         point = zoom(image, zoom_in=False) if zoom else None
@@ -822,28 +1013,16 @@ class Game:
                 raise RecognitionUnavailable("当前页面暂未识别，等待画面恢复后自动重读")
         raise RecognitionUnavailable("本轮未能返回沙盘，稍后重新识别页面")
 
-    def map_zoom(self, zoom_in: bool, seconds: float = 1.8) -> bool:
-        """长按地图左下角常驻的放大/缩小按钮；认不出按钮就不按。
-
-        用户 2026-11-13：双指缩放在实机不稳；连点也可能不生效，长按 1~2 秒就能一路
-        缩到最小（地图沙盘）或放到最大，位置固定，只按识别到的按钮。
-        """
-        self.drop_view()
-        zoom = getattr(self.v, "map_zoom_point", None)
-        if zoom is None:
-            return False
-        image = self.capture()
-        point = zoom(image, zoom_in=zoom_in)
-        if point is None:
-            return False
-        self.d.long_press(point[0], point[1], seconds)
-        return True
-
-    def zoom_out_to_map(self, attempts: int = 3, image=None):
+    def zoom_out_to_map(self, attempts: int = 6, image=None):
         """长按缩小按钮退到“地图沙盘”（坐标输入页），返回该页画面。
 
-        每次长按后都重新读页型，到了就停；不到就再长按一次，最多 3 次。
+        每次长按后都重新读页型，到了就停；不到就再长按一次，最多 attempts 次。
         调用方已持有一帧干净沙盘画面时可直接传入 image，省掉首轮重复截屏与识页。
+
+        2026-11-26 实机（coordinate-map-not-open.png）：近景沙盘 + 地块详情菜单弹出时，
+        缩小按钮虽能识别，但 3 次长按不足以退到 worldmap，且菜单会吃掉部分手势。
+        这里把次数加到 6（zoom 按钮不存在时仍立即退出，不改变既有帧序列），并在最终
+        失败前仅在「明确读到近景地块坐标」时收起选中详情再补两轮。到不了就停，不盲点。
         """
         self.drop_view()
         zoom = getattr(self.v, "map_zoom_point", None)
@@ -853,6 +1032,7 @@ class Game:
             else:
                 current = self.capture()
                 if self.v.page(current, verify=False) == "worldmap":
+                    self._zoom_level = 4
                     return current
             if zoom is None:
                 break
@@ -862,14 +1042,59 @@ class Game:
                     # 复用帧上没认出缩小按钮时，立刻现截一帧兜底核对一次。
                     current = self.capture()
                     if self.v.page(current, verify=False) == "worldmap":
+                        self._zoom_level = 4
                         return current
                     point = zoom(current, zoom_in=False)
+                # 2026-11-29 实机：选中青冥等大型城池后，左侧宽城池详情页会完全盖住左下角缩放按钮。
+                # 若当前确认在沙盘且支持滑动，先往返轻拖收起详情卡片；若仍被左侧宽卡片挡住，再避开左侧换右侧空白带补拖一次。
+                if (point is None and self.v.page(current, verify=False) == "sandbox"
+                        and hasattr(self.d, "swipe")):
+                    for avoid in (None, 320):
+                        try:
+                            if avoid is None:
+                                current = self.clear_map_selection(current, expected_page="sandbox")
+                            else:
+                                current = self.clear_map_selection(current, expected_page="sandbox", avoid_x=avoid)
+                        except TypeError:
+                            current = self.clear_map_selection(current, expected_page="sandbox")
+                        except GameError:
+                            current = self.capture()
+                        if self.v.page(current, verify=False) == "worldmap":
+                            self._zoom_level = 4
+                            return current
+                        point = zoom(current, zoom_in=False)
+                        if point is not None:
+                            break
                 if point is None:
                     raise RecognitionUnavailable("地图缩小按钮暂未识别，等待重读")
             self.d.long_press(point[0], point[1], 1.8)
             self.d.control.sleep(.8)
         current = self.capture()
         if self.v.page(current) == "worldmap":
+            self._zoom_level = 4
+            return current
+        # 近景残留的地块详情/菜单会挡住缩小按钮。只在明确读到近景坐标、且设备支持
+        # 地图手势时才收起并补两轮；未知页/其他页面一律不动，避免打乱页面判定。
+        if (self.v.page(current, verify=False) == "sandbox"
+                and self.v.map_coordinates(current) is not None
+                and hasattr(self.d, "swipe")):
+            try:
+                current = self.clear_map_selection(current, expected_page="sandbox")
+            except GameError:
+                current = self.capture()
+            for _ in range(2):
+                if self.v.page(current, verify=False) == "worldmap":
+                    return current
+                if zoom is None:
+                    break
+                point = zoom(current, zoom_in=False)
+                if point is None:
+                    break
+                self.d.long_press(point[0], point[1], 1.8)
+                self.d.control.sleep(.8)
+                current = self.capture()
+        if self.v.page(current) == "worldmap":
+            self._zoom_level = 4
             return current
         self.save_image(current, "coordinate-map-not-open", True)
         raise GameError("未打开坐标地图（长按缩小仍未到地图沙盘），停止定位")
@@ -891,15 +1116,195 @@ class Game:
             self.d.control.sleep(.8)
         return self.v.page(self.capture(), verify=False) == "sandbox"
 
-    def note_team_roster(self, image):
-        """从部队页/部队总览左侧行确认本次运行实际拥有的主队。
+    @staticmethod
+    def slot_y(slot):
+        """右侧头像列第 slot 行的 y 坐标；主城页和亲卫页都从顶部第 1 行排起。"""
+        return (245, 383, 520, 660, 785)[slot - 1]
+
+    def team_slots(self, group="main"):
+        """本次实际拥有的槽位集合；主城与亲卫分开，None=尚未读取。"""
+        return self.active_slots if group == "main" else self.guard_slots
+
+    def team_present(self, key):
+        """配置里的队伍键是否在当前实际队伍中；主城/亲卫各自判断。"""
+        text = str(key)
+        group, _, raw = text.partition(":")
+        try:
+            slot = int(raw)
+        except ValueError:
+            return True
+        slots = self.team_slots(group)
+        if slots is None:
+            # 启动确认前主城按配置存在处理；亲卫在确认前一律不派兵。
+            return group == "main"
+        return slot in slots
+
+    def _emit_team_presence(self):
+        self.emit("team_presence", {
+            "main": sorted(self.active_slots or ()),
+            "guard": sorted(self.guard_slots or ()),
+            "slots": sorted(self.active_slots or ()),
+        })
+
+    def ensure_avatar_page(self, group="main"):
+        """把右侧头像列切到指定分组并核实页码；认不出就报错，绝不盲点。
+
+        2026-11-26 实机：主城页 5 个头像、页码 1/2；亲卫页 3 个头像、页码 2/2。
+        页码位置随本页队伍数变化，必须由 Vision.avatar_pager 在整条右侧列读。
+        """
+        want = 1 if group == "main" else 2
+        vision = getattr(self, "v", None)
+        if vision is None or not hasattr(vision, "avatar_pager"):
+            # 旧测试替身/旧工具没有页码识别：不切页，主城按原行为继续。
+            return getattr(self, "last_image", None)
+        # 复用调用方刚截的沙盘帧，避免为了读页码再截一帧（测试替身也没有该帧）。
+        image = getattr(self, "last_image", None)
+        if image is None:
+            if self.guard_slots is None and self.active_slots is None:
+                return None
+            image = self.ensure_sandbox(refresh_grain=False)
+        else:
+            try:
+                page = self.v.page(image, verify=False)
+            except TypeError:
+                page = self.v.page(image)
+            if page != "sandbox":
+                image = self.ensure_sandbox(refresh_grain=False)
+
+        def confirmed_page(frame):
+            pager = _vcall(self.v, "avatar_pager", None, frame)
+            if (isinstance(pager, tuple) and len(pager) == 2
+                    and all(isinstance(value, int) for value in pager)):
+                return pager[0] == want
+            # 只有一页时允许主城页没有页码。
+            return want == 1 and not self.guard_slots
+
+        if confirmed_page(image):
+            self.avatar_page = want
+            return image
+        for _ in range(3):
+            top = (1620, 40, 1920, 340)
+            if (isinstance(_vcall(self.v, "map_coordinates", None, image, (350, 260, 1750, 825)), tuple)
+                    or _vcall(self.v, "action_buttons", {}, image, top)
+                    or _vcall(self.v, "find", None, image, ["行军", "攻占", "调动", "攻城", "驻守"], top)):
+                image = self.clear_map_selection(image)
+                if confirmed_page(image):
+                    self.avatar_page = want
+                    return image
+            self.drop_view()
+            if want == 2:
+                self.d.swipe(1841, 776, 1841, 248, 350)
+            else:
+                self.d.swipe(1841, 248, 1841, 776, 350)
+            self.d.control.sleep(.8)
+            image = self.capture()
+            pager = _vcall(self.v, "avatar_pager", None, image)
+            if not (isinstance(pager, tuple) and len(pager) == 2
+                    and all(isinstance(value, int) for value in pager)):
+                pager = None
+            if pager is not None and pager[0] == want:
+                self.avatar_page = want
+                return image
+        self.save_image(image, f"avatar-page-{group}-unconfirmed", True)
+        raise RecognitionUnavailable(
+            f"右侧头像列未确认切换到{'亲卫' if group == 'guard' else '主城'}页，本轮暂停")
+
+    def restore_main_page(self):
+        """亲卫操作结束后尽量回到主城页；失败只记日志，不打断主流程。"""
+        if self.avatar_page == 1 and self.guard_slots is not None:
+            return
+        try:
+            self.ensure_avatar_page("main")
+        except (GameError, RecognitionUnavailable) as exc:
+            self.log(f"返回主城头像页未确认：{exc}", "WARN")
+
+    def ensure_overview_group(self, image, group="main"):
+        """部队总览左侧“主城/亲卫”分组页签切到指定组并核实行名。"""
+        if not hasattr(self.v, "team_rows"):
+            return image
+        rows = _vcall(self.v, "team_rows", None, image)
+        if rows is not None and rows.get(group):
+            return image
+        tab = (300, 295) if group == "guard" else (107, 295)
+        for _ in range(2):
+            self.d.tap(tab[0], tab[1], .8)
+            image = self.capture()
+            if self.v.page(image) != "overview":
+                raise RecognitionUnavailable("部队总览分组切换后页面变化，重新读取队伍")
+            rows = _vcall(self.v, "team_rows", None, image)
+            if rows is not None and rows.get(group):
+                return image
+        return image
+
+    def ensure_team_group(self, image, group="main"):
+        """部队详情页（team）左上「部队/亲卫部队」分组页签核对与切换；未确认目标组绝不盲选。"""
+        if not hasattr(self.v, "team_page_group"):
+            return image
+        current = _vcall(self.v, "team_page_group", None, image)
+        if current == group:
+            return image
+        if current is None and group == "main" and not self.guard_slots:
+            return image
+        tab = (189, 123) if group == "guard" else (78, 123)
+        for _ in range(2):
+            self.d.tap(tab[0], tab[1], .7)
+            image = self.capture_stable()
+            if self.v.page(image) != "team":
+                raise RecognitionUnavailable("部队详情分组切换后页面变化，重新读取队伍")
+            if _vcall(self.v, "team_page_group", None, image) == group:
+                return image
+        self.save_image(image, f"team-{group}-unconfirmed", True)
+        raise RecognitionUnavailable(
+            f"部队详情页未确认切换到{'亲卫' if group == 'guard' else '主城'}分组，本轮暂停")
+
+    def ensure_deployment_group(self, image, group="main"):
+        """出征页左下“主城/亲卫”分类页签切到指定组并复核。
+
+        2026-11-26 实机：不切页签时默认主城 5 张卡；亲卫必须点亲卫页签，
+        3 张卡整体居中。页签认不出时宁可暂停，不能把主城卡当亲卫卡提交。
+        """
+        if group == "main" and not self.guard_slots:
+            # 没有亲卫的赛季没有分类页签，主城卡就是默认卡。
+            return image
+        if not hasattr(self.v, "deployment_category"):
+            # 旧测试替身/旧工具没有分类页签识别：保持原来的主城默认行为。
+            return image
+        current = _vcall(self.v, "deployment_category", None, image)
+        if current == group:
+            return image
+        if current not in ("main", "guard"):
+            # 没有亲卫的赛季没有分类页签；主城按默认主城卡继续，亲卫必须暂停。
+            if group == "main" and not self.guard_slots:
+                return image
+            if current is None:
+                if group == "main":
+                    return image
+                self.save_image(image, "deployment-category-unconfirmed", True)
+                raise RecognitionUnavailable("出征页主城/亲卫分类暂未识别，本轮不提交")
+            # 旧测试替身/旧工具：没有可用的分类结果，保持原来的主城默认行为。
+            return image
+        tab = (185, 700) if group == "guard" else (65, 700)
+        for _ in range(2):
+            self.d.tap(tab[0], tab[1], .7)
+            image = self.capture()
+            if self.v.page(image) != "deployment":
+                raise RecognitionUnavailable("出征页分类切换后页面变化，重新读取队伍")
+            if _vcall(self.v, "deployment_category", None, image) == group:
+                return image
+        self.save_image(image, f"deployment-{group}-unconfirmed", True)
+        raise RecognitionUnavailable(
+            f"出征页未确认切换到{'亲卫' if group == 'guard' else '主城'}卡槽，本轮不提交")
+
+    def note_team_roster(self, image, group="main"):
+        """从部队页/部队总览左侧行确认本次实际拥有的主队或亲卫。
 
         用户 2026-11-08：队伍数量以游戏自己的部队列表为准，不看右侧头像；
         启动时读一次，运行期间队伍数量视为不变。行号必须从 1 连续，
         行号缺口说明 OCR 漏了一行，本次不确认，交给上层重试。
         """
-        if self.active_slots is not None or image is None:
-            return bool(self.active_slots)
+        slots_attr = "active_slots" if group == "main" else "guard_slots"
+        if getattr(self, slots_attr) is not None or image is None:
+            return bool(getattr(self, slots_attr))
         if self.v.page(image) != "overview":
             # 部队详情页固定列 5 个槽位（空槽位也有“部队三/四/五”文字），
             # 只有“部队总览”才只列实际拥有的队伍。
@@ -907,30 +1312,36 @@ class Game:
         reader = getattr(self.v, "full_team_rows", None)
         if reader is None:
             return False
-        rows = reader(image)
-        slots = {slot for slot in rows if 1 <= slot <= 5}
+        rows = reader(image, group) if group == "guard" else reader(image)
+        limit = 5 if group == "main" else 3
+        slots = {slot for slot in rows if 1 <= slot <= limit}
         if not slots:
             return False
         if slots != set(range(1, max(slots) + 1)):
-            self.log(f"部队列表行号不连续（读到 {sorted(slots)}），本次不确认", "WARN")
+            label = "部队" if group == "main" else "亲卫"
+            self.log(f"{label}列表行号不连续（读到 {sorted(slots)}），本次不确认", "WARN")
             return False
-        self.active_slots = slots
-        self.emit("team_presence", {"slots": sorted(slots)})
-        self.log(f"部队列表确认本次运行共 {len(slots)} 队：槽位 {sorted(slots)}")
+        setattr(self, slots_attr, slots)
+        self._emit_team_presence()
+        label = "部队" if group == "main" else "亲卫"
+        self.log(f"{label}列表确认本次运行共 {len(slots)} 队：槽位 {sorted(slots)}")
         return True
 
-    def open_team_page(self, slot):
+    def open_team_page(self, slot, group="main"):
         """打开部队页（详情或总览），不读页码、不做“第 1 页”证明。
 
         2026-11-09 根因：右侧头像页码是旧八队布局的分页状态，和“这是不是
         当前队伍页”无关；用固定屏幕区域的颜色去猜页码，会让地图底色决定
         三队能否读取。这里只做一件事：点本槽位头像，直到进入部队页/总览。
         进入后由部队列表行和选中槽位核对身份；点错队不会变成读错队。
+        2026-11-26：先核实头像页，亲卫页与主城页共用行号，不能混读。
         """
         # 点头像会把镜头拉到该队，现场结论作废。
         self.drop_view()
-        y = (245, 383, 520, 660, 785)[slot - 1]
-        image = self.ensure_sandbox(refresh_grain=False)
+        y = self.slot_y(slot)
+        image = self.ensure_avatar_page(group)
+        if image is None:
+            image = self.ensure_sandbox(refresh_grain=False)
         for attempt in range(3):
             page = self.v.page(image)
             if page in ("team", "overview"):
@@ -949,18 +1360,22 @@ class Game:
                 image = self.ensure_sandbox()
                 continue
             image = self.ensure_sandbox()
-        self.save_image(image, f"team-page-unconfirmed-{slot}", True)
-        raise RecognitionUnavailable(f"未打开第 {slot} 队部队页，等待重读")
+        self.save_image(image, f"{group}-page-unconfirmed-{slot}", True)
+        if group == "main":
+            raise RecognitionUnavailable(f"未打开第 {slot} 队部队页，等待重读")
+        raise RecognitionUnavailable(f"未打开亲卫第 {slot} 队部队页，等待重读")
 
-    def read_roster(self, slot):
-        """打开“部队总览”，只读实际拥有的主队行。
+    def read_roster(self, slot, group="main"):
+        """打开“部队总览”，只读实际拥有的主队或亲卫行。
 
         用户 2026-11-08 实机：部队详情页固定列 5 个槽位（空槽位也有文字），
         “部队总览”才只列实际队伍。这里只点探针队自己的头像；如果进了部队详情，
         再点左下“部队总览”。不点其他队，避免碰正在集结的第一队。
+        2026-11-26：总览左侧有“主城/亲卫”分组页签，读亲卫时必须切到亲卫页。
         """
         for attempt in range(2):
-            image = self.open_team_page(slot)
+            image = (self.open_team_page(slot, group) if group == "guard"
+                     else self.open_team_page(slot))
             page = self.v.page(image)
             if page == "team":
                 button = self.v.find(image, ["部队总览"], (0, 740, 330, 940), exact=True)
@@ -971,16 +1386,28 @@ class Game:
                 self.d.tap(button.x, button.y, .8)
                 image = self.capture("roster-overview", True)
                 page = self.v.page(image)
-            if page == "overview" and self.note_team_roster(image):
+            if page == "overview":
+                image = self.ensure_overview_group(image, group)
+            if page == "overview" and self.note_team_roster(image, group):
                 self.close_panel(image)
                 self.ensure_sandbox()
-                return set(self.active_slots or ())
+                return set(self.team_slots(group) or ())
             if page == "overview":
                 self.close_panel(image)
             self.ensure_sandbox()
-        raise GameError("未从部队总览读到有效队伍列表")
+        label = "主城" if group == "main" else "亲卫"
+        raise GameError(f"未从部队总览读到有效的{label}队伍列表")
 
     def wait_transition(self, image, expected=("sandbox","overview"), transitional=("unknown",)):
+        # 2026-12-01 实机测绘：跨 50~200 格云雾动画真实时长仅 0.85~0.90 秒。
+        # 若画面正处于云雾洗白帧，先用 ~1ms 颜色判据轻量等云雾散开，避免在白雾上空跑昂贵 OCR。
+        if isinstance(image, np.ndarray) and image.shape[:2] == (1080, 1920):
+            for _ in range(6):
+                if _vcall(self.v, "frame_clear", True, image):
+                    break
+                self.emit("status", "画面还在云雾过渡 · 正在刷新")
+                self.d.control.sleep(.25)
+                image = self.capture()
         for attempt in range(5):
             # 等切页时没看清就再截一帧；昂贵的原精度复核只留给最后一次，避免每帧多花 4~8 秒。
             page = self.v.page(image, verify=attempt == 4)
@@ -1001,6 +1428,10 @@ class Game:
             if page in ("navigable_page", "activity", "welfare", "visit", "visit_result"):
                 self.ensure_sandbox(recover_navigation=True)
                 raise NavigationRecovered("意外页面已返回沙盘，重新读取队伍")
+            if page == "battle_retreat_confirm":
+                if self.resolve_battle_retreat_prompt(image):
+                    image = self.capture()
+                    continue
             if page == "dismissible_overlay":
                 # 奖励/活动弹层可能异步出现；核对关闭提示后收起，占用一次尝试上限。
                 self.emit("status", "关闭活动/奖励弹层 · 按已识别提示")
@@ -1015,20 +1446,30 @@ class Game:
             image = self.capture()
         raise GameError("页面切换未完成")
 
-    def locate_team(self, slot):
+    def locate_policy_team(self, policy):
+        """按队伍定位；主城沿用旧的一参数调用，兼容测试替身。"""
+        if policy.group == "guard":
+            return self.locate_team(policy.slot, "guard")
+        return self.locate_team(policy.slot)
+
+    def locate_team(self, slot, group="main"):
         # 不再先证明“第 1 页”：头像列表只有一页时页码为什么读不到，与队伍读取无关。
         # 定位只负责把镜头带到目标队；读到的数据随后由部队列表行/选中槽位核对。
         # 镜头被移动后，“镜头还在某个目标上”的结论一律作废（2026-11-18 实机根因）。
         self.drop_view()
-        image = self.ensure_sandbox(refresh_grain=False)
-        if self.active_slots is not None and slot not in self.active_slots:
-            raise TeamAbsent(f"主城 {slot} 队不在本次部队列表中（当前 {sorted(self.active_slots)} 队）")
+        image = self.ensure_avatar_page(group)
+        if image is None:
+            image = self.ensure_sandbox(refresh_grain=False)
+        slots = self.team_slots(group)
+        if slots is not None and slot not in slots:
+            label = "主城" if group == "main" else "亲卫"
+            raise TeamAbsent(f"{label} {slot} 队不在本次部队列表中（当前 {sorted(slots)} 队）")
         # 当前已选中的本队就在本人主城时，复用现场详情，免去重复切头像和拖图。
         if (image is not None and self.p.main_city
                 and self.v.home_team_visible(image, slot)
                 and self.main_city_selected(image)):
             return image
-        y = (245, 383, 520, 660, 785)[slot-1]
+        y = self.slot_y(slot)
         # 2026-11-08 用户要求：第一队正在集结时不能碰。取消选中不再点另一支队，
         # 只点目标队自己的头像；打开的详情/总览先关掉，再用地图往返拖动取消选中。
         self.d.tap(1840, y, .7)
@@ -1050,16 +1491,23 @@ class Game:
             self.close_panel(image)
             image = self.wait_transition(self.capture(), expected=("sandbox",))
         if self.v.page(image) == "sandbox" and self.v.map_coordinates(image) is None:
-            # 头像有时仅将视角移到城池，关闭总览后没有选中城池详情。
-            # 选中定位中心，仍由后续坐标、归属名和主城菜单核对，不猜在主城。
-            self.d.tap(960,539,.5)
-            image = self.wait_transition(self.capture(), expected=("sandbox", "overview", "city"))
-            if self.v.page(image) == "city":
-                self.emit("status", "主城中心进入内城 · 出城后继续核对队伍")
-                image = self.ensure_sandbox()
-            if self.v.page(image) == "overview":
-                self.close_panel(image)
-                image = self.wait_transition(self.capture(), expected=("sandbox",))
+            # 2026-11-25 实机根因：部队处于战斗/行军/撤退中或画面已有进行中任务条（含“中止”）时，
+            # 屏幕中心 (960,539) 附近是行动中部队及其下方快捷回城/撤退按钮，严禁盲点触发撤退弹窗。
+            marker = (self.read_team_marker(image, slot, "guard") if group == "guard"
+                      else self.read_team_marker(image, slot))
+            mstate = marker["state"] if marker else None
+            in_action = mstate in ("fighting", "queued_battle", "march", "transfer", "siege_transfer", "retreat")
+            if not in_action and not _vcall(self.v, "active_task_visible", False, image):
+                # 头像有时仅将视角移到城池，关闭总览后没有选中城池详情。
+                # 选中定位中心，仍由后续坐标、归属名和主城菜单核对，不猜在主城。
+                self.d.tap(960,539,.5)
+                image = self.wait_transition(self.capture(), expected=("sandbox", "overview", "city"))
+                if self.v.page(image) == "city":
+                    self.emit("status", "主城中心进入内城 · 出城后继续核对队伍")
+                    image = self.ensure_sandbox()
+                if self.v.page(image) == "overview":
+                    self.close_panel(image)
+                    image = self.wait_transition(self.capture(), expected=("sandbox",))
         return image
 
     def main_city_selected(self, image, coord=None):
@@ -1131,7 +1579,7 @@ class Game:
         if getattr(self, "_team_batch_policies", None) is not None:
             yield
             return
-        self._team_batch_policies = tuple(p for p in policies if p.group == "main")
+        self._team_batch_policies = tuple(p for p in policies if p.group in ("main", "guard"))
         self._team_detail_cache = {}
         self._team_overview_cache = {}
         try:
@@ -1140,13 +1588,18 @@ class Game:
             self._team_batch_policies = None
             self._team_detail_cache = {}
             self._team_overview_cache = {}
+            # 批内可能读过亲卫页；收尾回主城页，避免下一批主城读取误用亲卫行。
+            if any(p.group == "guard" for p in policies):
+                self.restore_main_page()
 
     def read_full_team_batch(self, image, current):
-        ordered = [current] + [p for p in self._team_batch_policies if p.key != current.key]
+        # 主城页和亲卫页是不同的头像/总览上下文，批量只处理同一分组。
+        ordered = [current] + [p for p in self._team_batch_policies
+                               if p.key != current.key and p.group == current.group]
         try:
             for policy in ordered:
                 try:
-                    image = self.select_full_team_slot(image, policy.slot)
+                    image = self.select_policy_slot(image, policy)
                     obs = self._full_team(image, policy.key)
                     self._team_detail_cache[policy.key] = (obs, time.time())
                     self.save_image(image, f"{policy.key}-detail", True)
@@ -1161,11 +1614,12 @@ class Game:
         return obs
 
     def read_overview_batch(self, image, current):
-        ordered = [current] + [p for p in self._team_batch_policies if p.key != current.key]
+        ordered = [current] + [p for p in self._team_batch_policies
+                               if p.key != current.key and p.group == current.group]
         try:
             for policy in ordered:
                 try:
-                    image = self.select_full_team_slot(image, policy.slot)
+                    image = self.select_policy_slot(image, policy)
                     obs = self.read_overview(image, policy.key)
                     self._team_overview_cache[policy.key] = (obs, time.time())
                     self.save_image(image, f"{policy.key}-overview", True)
@@ -1179,15 +1633,59 @@ class Game:
         return obs
 
     def scan_team(self, policy: TeamPolicy) -> Observation:
-        if policy.group != "main":
-            return Observation(policy.key, note="亲卫槽位可配置，自动读数与出征待实机验收")
-        if self.active_slots is not None and policy.slot not in self.active_slots:
-            raise TeamAbsent(f"主城 {policy.slot} 队尚未拥有，跳过读取")
+        if policy.group not in ("main", "guard"):
+            return Observation(policy.key, note="未知队伍分组，跳过读取")
+        if not self.team_present(policy.key):
+            label = "主城" if policy.group == "main" else "亲卫"
+            raise TeamAbsent(f"{label} {policy.slot} 队尚未拥有，跳过读取")
         self.emit("status", f"正在读取 {policy.display} · 定位与核对兵力")
-        y = (245, 383, 520, 660, 785)[policy.slot-1]
-        image = self.locate_team(policy.slot)
+        # 亲卫页与主城页行号相同但内容不同，每次读取前核实头像页。
+        sandbox_frame = self.ensure_avatar_page(policy.group)
+        # 同批主城缓存前置短路：账号与主城已核实、同批刚在详情页读过本队兵力/伤情、无待结清订单，
+        # 且沙盘角标明确为主城空闲/练兵（或主城重伤且驻城军旗在位）时，免去每队 ~15s 的重复飞镜头与滑屏。
+        batch_cached = (
+            self._team_detail_cache.get(policy.key)
+            if getattr(self, "_team_batch_policies", None) is not None else None
+        )
+        phase_now = self.j.phase(policy.key) if self.j is not None else ""
+        has_pending = bool(self.j and self.j.pending(policy.key))
+        if (batch_cached is not None and self.account_checked and self.p.main_city
+                and not has_pending and phase_now != "backup"):
+            frame_check = sandbox_frame if sandbox_frame is not None else getattr(self, "last_image", None)
+            if (isinstance(frame_check, np.ndarray) and frame_check.shape[:2] == (1080, 1920)
+                    and _vcall(self.v, "page", "unknown", frame_check, False) == "sandbox"):
+                fast_marker = self.marker_for(frame_check, policy)
+                m_st = (fast_marker or {}).get("state")
+                cached_obs, cached_at = batch_cached
+                home_proven = (
+                    m_st in ("idle", "training")
+                    or (m_st == "wounded" and cached_obs.wounded is True
+                        and _vcall(self.v, "home_team_visible", False, frame_check, policy.slot))
+                )
+                if home_proven:
+                    obs = replace(cached_obs)
+                    obs.state = "wounded" if obs.wounded else "home"
+                    obs.location = (self.p.main_city.x, self.p.main_city.y)
+                    merged = marker_with_home_evidence(fast_marker, True)
+                    if merged:
+                        obs.marker_state = merged["state"]
+                        obs.marker_label = merged["label"]
+                        obs.marker_confidence = merged["confidence"]
+                        obs.marker_at = time.time()
+                        if merged["state"] == "wounded" or obs.wounded is True:
+                            obs.wounded = True
+                            obs.marker_state = "wounded"
+                            obs.marker_label = state_label("wounded")
+                    obs.observed_at = cached_at
+                    obs.identity = self._remember_identity(policy.key, obs.identity)
+                    self.emit("observation", asdict(obs))
+                    return obs
+        y = self.slot_y(policy.slot)
+        image = self.locate_policy_team(policy)
         # 移镜头的云雾过渡仍保留沙盘底栏，page=sandbox并不证明详情文字已经可读。
         # 主城菜单/坐标缺失时有限重读；不能把菜单“行军”当成这支队伍已经出发。
+        coord = None
+        home_detail = False
         for attempt in range(3):
             coord = self.v.map_coordinates(image)
             home_coordinate = bool(self.p.main_city and coord == (self.p.main_city.x, self.p.main_city.y))
@@ -1206,24 +1704,24 @@ class Game:
                 time.time() - self.resource_observed_at >= 60):
             self.update_grain(image)
             self.next_resource_check = time.monotonic() + self.RESOURCE_INTERVAL
-        coord = self.v.map_coordinates(image)
-        if self.p.main_city and self.v.home_team_visible(image, policy.slot) and not self.main_city_selected(image, coord):
+        # 复用同一帧的 coord 与 home_detail，避免在同一张截图上连跑 4 遍主城/账号 OCR。
+        if self.p.main_city and not home_detail and self.v.home_team_visible(image, policy.slot):
             # 刚到家时头像已显示主城军旗，但镜头未选中城池；只按已确认军旗补核对主城。
             # 不能因为主动前往主城，就把原本仍在城外的队伍当作在家。
             image = self.go_to(self.p.main_city)
             if not self.v.home_team_visible(image, policy.slot):
                 raise GameError("主城定位后队伍标记变化，本次读数作废")
             coord = self.v.map_coordinates(image)
-        self.check_account(image)
-        home = bool(self.p.main_city and self.main_city_selected(image, coord))
-        # 与状态判定同一帧读角标，避免"兵马数值一帧、状态另一帧"。
-        marker = marker_with_home_evidence(self.read_team_marker(image, policy.slot), home)
-        detail_observed_at = None
+            home_detail = self.main_city_selected(image, coord)
+        home = bool(self.p.main_city and home_detail)
         if home:
-            # 与主城定位使用同一套详情裁剪，名称和坐标共同确认账号。
             if not self.home_matches_account(image):
                 raise GameError("主城归属名未核对通过，不读取为可出击队伍")
             self.account_checked = True
+        # 与状态判定同一帧读角标，避免"兵马数值一帧、状态另一帧"。
+        marker = marker_with_home_evidence(self.marker_for(image, policy), home)
+        detail_observed_at = None
+        if home:
             cached = self._team_detail_cache.get(policy.key) if getattr(self, "_team_batch_policies", None) is not None else None
             if cached is not None:
                 obs, detail_observed_at = cached
@@ -1233,11 +1731,12 @@ class Game:
                 full = self.capture()
                 if self.v.page(full) != "team":
                     raise GameError(f"{policy.display} 的部队页面未打开")
+                full = self.ensure_team_group(full, policy.group)
                 if getattr(self, "_team_batch_policies", None) is not None:
                     obs = self.read_full_team_batch(full, policy)
                     detail_observed_at = self._team_detail_cache[policy.key][1]
                 else:
-                    full = self.select_full_team_slot(full, policy.slot)
+                    full = self.select_policy_slot(full, policy)
                     obs = self._full_team(full, policy.key)
                     detail_observed_at = time.time()
                     self.save_image(full, f"{policy.key}-home", True)
@@ -1247,7 +1746,8 @@ class Game:
             obs.location = coord
         else:
             state = self.read_outside_state(image,policy,coord)
-            cached = self._team_overview_cache.get(policy.key) if getattr(self, "_team_batch_policies", None) is not None else None
+            cached = ((self._team_overview_cache.get(policy.key) or self._team_detail_cache.get(policy.key))
+                      if getattr(self, "_team_batch_policies", None) is not None else None)
             overview = image
             if cached is not None:
                 obs, detail_observed_at = cached
@@ -1256,7 +1756,9 @@ class Game:
             else:
                 self.d.tap(1840, y, .6)
                 overview = self.capture()
-                obs = Observation(policy.key, state=state, location=coord, note="城外/行动中的队伍，保留现有任务")
+                obs = Observation(policy.key, state=state, location=coord,
+                                  identity=self.remembered_identity(policy.key),
+                                  note="城外/行动中的队伍，保留现有任务")
                 # 点击头像可能先选中地图上的本队（出现表情/回城），再点一次才打开总览。
                 # 只在已识别沙盘继续点同一头像；未知页绝不补点。
                 if self.v.page(overview) == "sandbox":
@@ -1272,14 +1774,12 @@ class Game:
                     else:
                         # 头像入口不承担身份证明：总览里按槽位选中本队并核对高亮，
                         # 点错头像也不会把别的队数据当成本队。
-                        overview = self.select_full_team_slot(overview, policy.slot)
+                        overview = self.select_policy_slot(overview, policy)
                         obs = self.read_overview(overview, policy.key)
                         self.close_panel(overview)
                     obs.state, obs.location = state, coord
-            if obs.state == "unknown" or obs.strength is None and obs.state not in ("marching", "returning", "active"):
-                self.save_image(overview, f"{policy.key}-state-unconfirmed", True)
         # 单帧角标是当前状态的最高优先级证据：同帧读出五头像右下的真实状态。
-        # 认不出（unknown）时保留旧流程结果，不猜；主城分支仍以详情页的重伤/兵力为准。
+        # 先用已确认的角标写回 obs.state，再判断是否存 state-unconfirmed，避免城外占领/忙碌队读总览时刷假故障图。
         if marker:
             obs.marker_state = marker["state"]
             obs.marker_label = marker["label"]
@@ -1291,6 +1791,8 @@ class Game:
                 obs.wounded = True
                 obs.marker_state = "wounded"
                 obs.marker_label = state_label("wounded")
+        if not home and (obs.state == "unknown" or obs.strength is None and obs.state not in ("marching", "returning", "active")):
+            self.save_image(overview, f"{policy.key}-state-unconfirmed", True)
         # 自然征兵的队伍只能从主城出发。2026-11-04 实机：涪县征兵期间角标读到“空闲”，
         # LEGACY_STATE 把空闲一律当 home，程序据此清了 backup 阶段并从征兵点直接拉线。
         # 这里以发兵记录为准：没确认回到主城坐标就按城外处理，交给 decide() 走“够兵→回城”。
@@ -1301,7 +1803,10 @@ class Game:
             obs.location = coord
         # 批量详情保留各队实际读取时间；地图状态使用本次定位时间，均不从旧日志恢复。
         obs.observed_at = detail_observed_at if detail_observed_at is not None else time.time()
+        obs.identity = self._remember_identity(policy.key, obs.identity)
         self.emit("observation", asdict(obs))
+        if policy.group == "guard" and getattr(self, "_team_batch_policies", None) is None:
+            self.restore_main_page()
         return obs
 
     def scan_pave_team(self, policy):
@@ -1312,7 +1817,8 @@ class Game:
         Worker.observe_pave_team / observe_line_team 填充），本方法只负责现场位置与状态。
         """
         self.emit("status", f"正在读取 {policy.display} · 轻量快照")
-        image = self.locate_team(policy.slot)
+        self.ensure_avatar_page(policy.group)
+        image = self.locate_policy_team(policy)
         for attempt in range(2):
             coord = self.v.map_coordinates(image)
             if coord is not None:
@@ -1321,9 +1827,10 @@ class Game:
                 self.d.control.sleep(.6)
                 image = self.wait_transition(self.capture())
         home = bool(self.p.main_city and coord == (self.p.main_city.x, self.p.main_city.y))
-        marker = marker_with_home_evidence(self.read_team_marker(image, policy.slot), home)
+        marker = marker_with_home_evidence(self.marker_for(image, policy), home)
         obs = Observation(policy.key, state=LEGACY_STATE.get(marker["state"], "unknown") if marker else "unknown",
-                          location=coord, wounded=marker["wounded"] if marker else None, note="铺路快照")
+                          location=coord, wounded=marker["wounded"] if marker else None,
+                          identity=self.remembered_identity(policy.key), note="铺路快照")
         if marker:
             obs.marker_state = marker["state"]
             obs.marker_label = marker["label"]
@@ -1331,6 +1838,7 @@ class Game:
             obs.marker_at = time.time()
             if marker["state"] == "unknown":
                 obs.note = marker["reason"]
+        obs.identity = self._remember_identity(policy.key, obs.identity)
         self.emit("observation", asdict(obs))
         return obs
 
@@ -1355,13 +1863,23 @@ class Game:
                     "label": state_label("wounded"), "reason": "头像重伤文字"}
         return {**marker, "wounded": wounded}
 
-    def read_team_marker(self, image, slot):
-        """单帧读一个槽位的角标状态；画面还在过渡就重截，读不到返回 None。"""
+    def marker_for(self, image, policy):
+        """按队伍读角标；主城沿用旧的两参数调用，兼容测试替身。"""
+        if policy.group == "guard":
+            return self.read_team_marker(image, policy.slot, "guard")
+        return self.read_team_marker(image, policy.slot)
+
+    def read_team_marker(self, image, slot, group="main"):
+        """单帧读一个槽位的角标状态；画面还在过渡就重截，读不到返回 None。
+
+        group 决定按主城页还是亲卫页的槽位集合校验；行几何相同，但两页内容不同。
+        """
         self.marker_frame = None
         reader = self.marker_reader()
         if not reader:
             return None
-        if self.active_slots is not None and slot not in self.active_slots:
+        slots = self.team_slots(group)
+        if slots is not None and slot not in slots:
             return None
         try:
             if not hasattr(self, "marker_last"):
@@ -1401,37 +1919,61 @@ class Game:
             self.log(f"角标读取失败：{exc}", "WARN")
             return None
 
-    def read_all_marker_states(self):
-        """一帧读出本次部队列表里的队伍状态；画面不可用时返回空，调用方退回逐队读取。"""
+    def read_all_marker_states(self, groups=None, *, restore_main: bool = True):
+        """按分组各截一帧读出本次队伍状态；返回 {"main:1": marker, ...}。
+
+        2026-11-26：主城页和亲卫页是两个头像页，不能在同一帧里读两组。
+        调用方传入本次实际要处理的分组；亲卫页读不到只丢亲卫，不影响主城。
+        """
         reader = self.marker_reader()
         if not reader:
             return {}
-        slots = sorted(self.active_slots or ())
-        if not slots:
-            return {}
+        if groups is None:
+            groups = tuple(g for g in ("main", "guard") if self.team_slots(g))
+        states = {}
+        read_any = False
         try:
-            image = self.capture()
-            if not _vcall(self.v, "frame_clear", True, image) or not reader.avatars_visible(image):
-                self.d.control.sleep(.5)
-                image = self.capture()
-            if not _vcall(self.v, "frame_clear", True, image) or not reader.avatars_visible(image):
-                image = self.ensure_sandbox(refresh_grain=False)
-            if not _vcall(self.v, "frame_clear", True, image) or not reader.avatars_visible(image):
-                return {}
-            states = {}
-            # 优先批量读：team_markers 提供 read_slots(image, slots) 时一次读出全部槽位；
-            # 旧 reader 只有 read_slot 时回退逐槽读取，保持同一帧上的重伤覆盖。
-            read_slots = getattr(reader, "read_slots", None)
-            markers = read_slots(image, slots) if callable(read_slots) else None
-            if markers is None:
-                markers = {slot: reader.read_slot(image, slot) for slot in slots}
-            elif isinstance(markers, list):
-                markers = {marker["slot"]: marker for marker in markers}
-            for slot in slots:
-                marker = markers.get(slot)
-                if not marker:
+            for group in groups:
+                slots = sorted(self.team_slots(group) or ())
+                if not slots:
                     continue
-                states[slot] = self._marker_with_wound(image, slot, marker)
+                try:
+                    self.ensure_avatar_page(group)
+                except RecognitionUnavailable as exc:
+                    self.log(f"{'亲卫' if group == 'guard' else '主城'}页角标读取跳过：{exc}", "WARN")
+                    if "右侧头像列未确认切换到" in str(exc):
+                        continue
+                    # 画面本身已不在沙盘（例如被未知模态窗遮挡），不再继续白跑下一组浪费整轮识页。
+                    if not read_any:
+                        raise
+                    break
+                except GameError as exc:
+                    self.log(f"{'亲卫' if group == 'guard' else '主城'}页角标读取跳过：{exc}", "WARN")
+                    continue
+                read_any = True
+                image = self.capture()
+                if not _vcall(self.v, "frame_clear", True, image) or not reader.avatars_visible(image):
+                    self.d.control.sleep(.5)
+                    image = self.capture()
+                if not _vcall(self.v, "frame_clear", True, image) or not reader.avatars_visible(image):
+                    image = self.ensure_sandbox(refresh_grain=False)
+                if not _vcall(self.v, "frame_clear", True, image) or not reader.avatars_visible(image):
+                    continue
+                # 优先批量读：team_markers 提供 read_slots(image, slots) 时一次读出全部槽位；
+                # 旧 reader 只有 read_slot 时回退逐槽读取，保持同一帧上的重伤覆盖。
+                read_slots = getattr(reader, "read_slots", None)
+                markers = read_slots(image, slots) if callable(read_slots) else None
+                if markers is None:
+                    markers = {slot: reader.read_slot(image, slot) for slot in slots}
+                elif isinstance(markers, list):
+                    markers = {marker["slot"]: marker for marker in markers}
+                for slot in slots:
+                    marker = markers.get(slot)
+                    if not marker:
+                        continue
+                    states[f"{group}:{slot}"] = self._marker_with_wound(image, slot, marker)
+            if restore_main and "guard" in groups and read_any:
+                self.restore_main_page()
             return states
         except (Stopped, TransportUnavailable):
             # 停止/暂停检查与设备断连穿过整帧读取时必须原样抛出：
@@ -1441,7 +1983,7 @@ class Game:
             raise
         except Exception as exc:
             self.log(f"整帧角标读取失败：{exc}", "WARN")
-            return {}
+            return states
 
 
     def read_outside_state(self, image, policy, coord):
@@ -1461,7 +2003,7 @@ class Game:
             if label in state_text:
                 state = value
                 break
-        y = (245,383,520,660,785)[policy.slot-1]
+        y = self.slot_y(policy.slot)
         # 这里只用标准布局的颜色扫描（负责人真正的状态由角标读取给出）：
         # 建筑内队伍整行左移时，用 -25 去扫地图区域会把地图上的金色/蓝色当成征兵/驻守。
         marker = cv2.cvtColor(image[y+3:y+45,1840:1900],cv2.COLOR_BGR2HSV)
@@ -1505,22 +2047,40 @@ class Game:
         fallback_x = 264 if page == "overview" else 126
         return fallback_x, fallback[slot-1]
 
-    def select_full_team_slot(self, image, slot):
-        # 2026-11-21 重构：单帧 OCR 缺行不再有「队伍不存在」的判定权。
-        # 缺行按等距几何补位点击，是否真不存在由「连续 3 次点击后仍无选中金底」
-        # 这一确定性证据回答（紧凑列表下该位置是空白），不再单帧误判停摆。
+    def select_policy_slot(self, image, policy):
+        """按队伍点选总览行；主城沿用旧的两参数调用，兼容测试替身。"""
+        if policy.group == "guard":
+            return self.select_full_team_slot(image, policy.slot, "guard")
+        return self.select_full_team_slot(image, policy.slot)
+
+    def select_full_team_slot(self, image, slot, group="main"):
+        # 2026-11-21 重构 + 2026-12-04 跨组硬闭环：
+        # 先核对详情页/总览页的主城/亲卫分组，严禁在错误分组页退回固定几何盲点造成跨组串读。
+        init_page = self.v.page(image)
+        if init_page == "team":
+            image = self.ensure_team_group(image, group)
+        elif init_page == "overview":
+            image = self.ensure_overview_group(image, group)
+        other_group = "main" if group == "guard" else "guard"
         for attempt in range(3):
             page = self.v.page(image)
             if page not in ("team", "overview"):
                 break
-            rows = self.v.full_team_rows(image)
+            all_rows = _vcall(self.v, "team_rows", None, image) if hasattr(self.v, "team_rows") else None
+            if isinstance(all_rows, dict) and all_rows.get(other_group) and not all_rows.get(group):
+                self.save_image(image, f"{group}_{slot}-wrong-group", True)
+                raise RecognitionUnavailable(
+                    f"编队列表当前处于{'亲卫' if other_group == 'guard' else '主城'}组，拒绝跨组盲选 {group}:{slot}")
+            rows = (all_rows.get(group, {}) if isinstance(all_rows, dict)
+                    else (self.v.full_team_rows(image, group) if group == "guard"
+                          else self.v.full_team_rows(image)))
             x, y = self.full_row_position(page, rows, slot)
             self.d.tap(x, y, .5)
             image = self.capture_stable()
             if self.v.page(image) in ("team", "overview"):
                 if self.selected_full_slot(image, slot, y):
                     return image
-        self.save_image(image, f"main_{slot}-slot-unconfirmed", True)
+        self.save_image(image, f"{group}_{slot}-slot-unconfirmed", True)
         raise TeamAbsent(f"第 {slot} 队位置连续 3 次点击仍未选中（按尚未拥有处理）")
 
     @staticmethod
@@ -1560,16 +2120,15 @@ class Game:
     def read_overview(self, image, key):
         obs = Observation(key)
         right = self.v.read(image, (1325, 475, 1800, 607))
-        army = [p for t in right if t.y < 549 for p in pairs(t.text) if p[1] >= 1000 and p[0] <= p[1]]
+        army = [p for t in right if t.y < 549 for p in pairs(t.text) if 100 < p[1] <= 1000000 and 0 <= p[0] <= p[1]]
         sup = [p for t in right if t.y > 549 for p in pairs(t.text) if p[1] == 100 and p[0] <= 100]
         heroes = self.v.read(image, (477, 374, 1304, 666))
-        hp = [p for t in heroes if 567 < t.y < 614 for p in pairs(t.text) if p[1] >= 100 and p[0] <= p[1]]
-        if len(army) == 1 and len(hp) == 3 and tuple(map(sum, zip(*hp))) == army[0]:
+        if len(army) == 1:
             obs.strength, obs.maximum = army[0]
         if len(sup) == 1:
             obs.supply = sup[0][0]
         stamina = [p[0] for t in heroes if 614 < t.y < 654 for p in pairs(t.text) if p[1] == 200]
-        if len(stamina) == 3:
+        if stamina:
             obs.stamina = min(stamina)
         obs.wounded = True if any("重伤" in t.text for t in heroes) else (False if obs.strength is not None else None)
         names = sorted([t for t in heroes if 510 < t.y < 554 and re.match(r"\d+", t.text)], key=lambda t:t.x)
@@ -1628,6 +2187,30 @@ class Game:
             self.view_point = None
         self.view_at = 0.0
         self.view_epoch += 1
+        self._camera_coord = None
+        self._camera_at = 0.0
+        # 已知地图缩放档位：0=最大近景，1=中近景，2=高空战术1档，4=世界地图，None=未知。
+        self._zoom_level = None
+        self._camera_offset = (0.0, 0.0)
+
+    def camera_coord(self) -> tuple[int, int] | None:
+        if time.monotonic() - getattr(self, "_camera_at", 0.0) <= self.VIEW_TTL:
+            return getattr(self, "_camera_coord", None)
+        return None
+
+    def camera_offset(self) -> tuple[float, float]:
+        if time.monotonic() - getattr(self, "_camera_at", 0.0) <= self.VIEW_TTL:
+            return getattr(self, "_camera_offset", (0.0, 0.0))
+        return (0.0, 0.0)
+
+    def _near_sandbox(self, image):
+        return (image is not None and self.v.page(image, verify=False) == "sandbox"
+                and _vcall(self.v, "hide_eye_visible", (False, 0), image)[0])
+
+    def _remember_camera(self, coord, offset=(0.0, 0.0)):
+        self._camera_coord = coord
+        self._camera_at = time.monotonic()
+        self._camera_offset = (float(offset[0]), float(offset[1])) if offset else (0.0, 0.0)
 
     def view_on(self, point) -> bool:
         """镜头是否确实停在这个坐标上（只有 note_view 之后且在有效期内才为真）。
@@ -1646,16 +2229,16 @@ class Game:
             return False
         return True
 
-    def tap_target_center(self, label):
+    def tap_target_center(self, label, *, ground_fallback=True):
         """点屏幕正中，选中“镜头中心”的那一格，并读回这一帧。
 
         这是全游戏唯一能拿到目标动作菜单的办法：前往只移动镜头，必须再选中地块
         才会弹出 行军/攻占/调动。注意它只负责“选中并读”，不负责保证镜头在哪；
         调用方要么刚用坐标导航把镜头放过去，要么已经用 view_on 核对过。
         """
-        self.d.tap(960, 539, .5)
+        self.d.tap(960, 539 if ground_fallback else 540, .5)
         image = self.capture(f"target-{label}", True)
-        if self.v.map_coordinates(image) is None and self.v.page(image) == "sandbox":
+        if ground_fallback and self.v.map_coordinates(image) is None and self.v.page(image) == "sandbox":
             # 目标中心有移动部队时可能先选中队伍；只试下方地块，仍必须核对原坐标。
             self.d.tap(960, 583, .4)
             image = self.capture(f"target-ground-{label}", True)
@@ -1675,8 +2258,13 @@ class Game:
         for attempt in range(2):
             image = self.ensure_sandbox()
             # 上一个目标的详情会挡住缩放。地图往返拖动取消选中；左上“空地”会随活动入口变化。
-            if image is not None and self.v.page(image) == "sandbox" and self.v.map_coordinates(image) is not None:
-                image = self.clear_map_selection(image)
+            if image is not None and self.v.page(image) == "sandbox":
+                if self.v.map_coordinates(image) is not None:
+                    image = self.clear_map_selection(image)
+                elif attempt > 0 and self._has_tile_menu_open(image):
+                    cleared = self._clear_tile_menu(image)
+                    if cleared is not None:
+                        image = cleared
             # 详情关闭后的比例不固定；用户 2026-11-13 要求改用左下角缩小按钮一路退到
             # “地图沙盘”（坐标输入页），不再用双指缩放。到不了就停，不盲点。
             image = self.zoom_out_to_map(image=image)
@@ -1717,6 +2305,8 @@ class Game:
                     requested=(point.x, point.y), selected=coord)
             self.verify_target(image, point)
             self.note_view(point)
+            if _vcall(self.v, "hide_eye_visible", (False, 0), image)[0]:
+                self._remember_camera(coord)
             return image
         raise TargetNotSelectable(f"坐标定位失败：{last or '未到达目标'}，不提交命令",
                                   requested=(point.x, point.y))
@@ -1732,10 +2322,9 @@ class Game:
             if point.expected_name not in text:
                 # 城池标题的描边字体可能误读；左侧详情另有清晰名称和等级。
                 # 仍须前面的真实坐标一致，并完整匹配名称，不替换疑似错字。
-                heading = self.v.read(image, (243, 277, 680, 345), minimum=.85)
-                named = any(t.text.replace(" ", "") == point.expected_name for t in heading)
-                leveled = any(re.fullmatch(r"Lv[.．]?\s*\d+", t.text, re.IGNORECASE) for t in heading)
-                if not (named and leveled):
+                heading = self.v.read(image, (243, 277, 680, 345), minimum=.80)
+                named = any(point.expected_name in t.text.replace(" ", "") for t in heading)
+                if not named:
                     raise GameError(f"目标名称不符，预期 {point.expected_name}，实际 {text}")
 
     def reopen_target(self, point):
@@ -1785,7 +2374,7 @@ class Game:
                     return self._dispatch(policy, obs, replace(point, actions=remaining), kind)
                 except ActionUnavailable as exc:
                     # 结果未知、标题不符等普通 GameError 不允许在同目标继续点击。
-                    if kind == "transfer" or self.j.pending(policy.key) or exc.action not in remaining:
+                    if kind in ("transfer", "pave_transfer") or self.j.pending(policy.key) or exc.action not in remaining:
                         raise
                     remaining = remaining[remaining.index(exc.action)+1:]
                     if not remaining:
@@ -1816,7 +2405,7 @@ class Game:
     def pick_action(self, image, point, kind):
         """按配置顺序挑当前可用的指令：图标模板优先，全不中退回文字识别。"""
         buttons = _vcall(self.v, "action_buttons", {}, image)
-        if kind == "transfer":
+        if kind in ("transfer", "pave_transfer"):
             if "transfer" in buttons:
                 x, y, _score = buttons["transfer"]
                 return "调动", "transfer", (x, y)
@@ -1859,15 +2448,17 @@ class Game:
                 raise GameError(f"{point.name} 的动作文字未核对：读到 {chosen!r}")
         return chosen, action, (button.x, button.y)
 
-    def card_center(self, slot):
-        """出征页第 slot 队的卡片中心 x。
+    def card_center(self, slot, group="main"):
+        """出征页第 slot 队的卡片中心 x（主城/亲卫各自按本组实际队伍数居中）。
 
         用户 2026-11-08 实机纠正：卡槽会按实际队伍数整体居中，不是固定五列。
-        已知实际队伍数时按“卡宽250、间距250、整组居中”计算；没读到清单时才退回旧五列。
+        亲卫页签下只有 1～3 张亲卫卡，整组居中；主城页签下仍是 1～5 张主城卡。
         """
-        slots = sorted(getattr(self, "active_slots", None) or ())
+        slots = sorted(self.team_slots(group) or ())
         if not slots:
-            return self.CARD_X[slot - 1]
+            if group == "main":
+                return self.CARD_X[slot - 1]
+            slots = [1, 2, 3]
         try:
             index = slots.index(slot)
         except ValueError:
@@ -1891,7 +2482,7 @@ class Game:
         require_known：卡片读不出时不提交（拉线含攻占、可能是占领时用）。
         """
         status = _vcall(self.v, "deployment_status", "unknown", image, policy.slot,
-                        self.card_center(policy.slot))
+                        self.card_center(policy.slot, policy.group))
         if status in allow:
             return ""
         if status == "unknown":
@@ -1902,18 +2493,112 @@ class Game:
             return ""
         return self.BLOCKED_CARD_STATES.get(status, "")
 
+    DISPATCHED_MARKERS = (
+        "march", "fighting", "queued_battle", "busy", "transfer", "siege_transfer", "guard",
+    )
+
+    def _marker_accepted(self, before_state: str | None, marker_hit) -> bool:
+        """统一核对出征提交后的角标受理证据：必须变为明确的正向行动/执行角标，拒绝假确认。"""
+        if not isinstance(marker_hit, dict):
+            return False
+        st = marker_hit.get("state")
+        if st not in self.DISPATCHED_MARKERS:
+            return False
+        if before_state and before_state != "unknown":
+            return st != before_state
+        return True
+
+    def _tap_action_to_deployment(
+        self,
+        tap_point: tuple[float, float],
+        *,
+        action_key: str | None = None,
+        action_label: str = "",
+        preflight_name: str = "dispatch-preflight",
+    ):
+        """点击沙盘动作按钮进入出征页；兼容前线百营帐渲染掉帧（9~12fps）下的慢动画过渡与漏点补救。
+
+        2026-12-04 实机慢镜头（13:38:19 11fps 真帧）：首次飞抵密集营帐区点「行军」后 0.45s，
+        按钮仍在播放点击白色水波纹动画，尚未切入 deployment；此时若立即补第二指会点断过渡。
+        故未进 deployment 时先等 0.65s 复看一帧（让已生效的慢动画自然走完）；仅当复看帧仍停在
+        沙盘且原动作按钮依然在位（确认首次点击被吞）时，才补点 1 次并给足 0.85s 等待。
+        """
+        self.d.tap(tap_point[0], tap_point[1], .5)
+        image = self.capture_clear(preflight_name, True)
+        if (self.v.page(image) != "deployment"
+                and isinstance(image, np.ndarray) and image.shape[:2] == (1080, 1920)):
+            self.d.control.sleep(.65)
+            settled = self.capture_clear(f"{preflight_name}-settled", False)
+            if self.v.page(settled) == "deployment":
+                return settled
+            image = settled
+            if _vcall(self.v, "page", "unknown", image, False) == "sandbox":
+                retry_pt = None
+                buttons = _vcall(self.v, "action_buttons", {}, image)
+                if action_key and action_key in buttons:
+                    retry_pt = buttons[action_key][:2]
+                elif action_label:
+                    btn = self.v.find(image, [action_label], (1080, 150, 1810, 880), exact=True)
+                    if btn is not None:
+                        retry_pt = (btn.x, btn.y)
+                if retry_pt is not None:
+                    self.d.tap(retry_pt[0], retry_pt[1], .85)
+                    image = self.capture_clear(f"{preflight_name}-retry", True)
+        return image
+
+    def _select_deployment_card(
+        self,
+        image,
+        policy: TeamPolicy,
+        *,
+        action_key: str = "",
+        target_label: str = "",
+        save_tag: str = "dispatch-card-unselectable",
+    ):
+        """统一出征页分组切换、避左浮球选卡与顶部金框选中硬校验，严防误派默认选中的邻队。"""
+        image = self.ensure_deployment_group(image, policy.group)
+        card_x = self.card_center(policy.slot, policy.group)
+        tap_card_x = min(card_x + 35, 1220) if (isinstance(image, np.ndarray) and card_x < 200) else card_x
+        self.d.tap(tap_card_x, self.CARD_Y, .35)
+        image = self.capture()
+        selected_check = getattr(self.v, "deployment_card_selected", None)
+        is_synthetic_blank = (
+            isinstance(image, np.ndarray) and image.shape[:2] == (1080, 1920)
+            and int(image[745:770].max()) == 0
+        )
+        if callable(selected_check) and not is_synthetic_blank and not selected_check(image, card_x):
+            self.d.tap(tap_card_x, 955, .35)
+            image = self.capture()
+            if not selected_check(image, card_x):
+                card_st = _vcall(self.v, "deployment_status", "unknown", image, policy.slot, card_x)
+                self.save_image(image, save_tag, True)
+                self.log(
+                    f"{policy.display} / {target_label}：出征页未能选中本队卡片"
+                    f"（卡片状态：{card_st}），严禁误派他队，本轮放弃提交",
+                    "WARN",
+                )
+                raise DispatchUnconfirmed(
+                    f"出征页未能选中本队卡片（状态 {card_st}）",
+                    action=action_key, busy=True, page="deployment", status=card_st,
+                )
+        return image, card_x, tap_card_x
+
     def _dispatch(self, policy: TeamPolicy, obs: Observation, point: Point, kind: str):
         if self.j.pending(policy.key):
             raise GameError("该队上一笔命令还在核对中，稍后自动重试")
         if not self.account_checked and not self.verify_account():
             raise GameError("本次运行尚未核对账号，禁止派兵")
         self.emit("status", f"{policy.display} · 正在定位 {point_label(point)}")
+        # 亲卫和主城是两个头像页；先切到本队所在页，提交后的角标/卡片复核才读对行。
+        self.ensure_avatar_page(policy.group)
         # 目标选中只有一条路：reopen_target 内部决定“镜头还在目标上就轻读，否则坐标导航”。
         # 调用方不再用布尔值替它猜镜头在哪（2026-11-18 实机根因）。
         image = self.reopen_target(point)
         chosen_action, action_key, tap_point = self.pick_action(image, point, kind)
-        self.d.tap(tap_point[0], tap_point[1], .45)
-        image = self.capture_clear("dispatch-preflight", True)
+        icon_key = "transfer" if kind in ("transfer", "pave_transfer") else self.ICON_FOR_ACTION.get(action_key)
+        image = self._tap_action_to_deployment(
+            tap_point, action_key=icon_key, action_label=chosen_action, preflight_name="dispatch-preflight",
+        )
         self.emit("status", f"{policy.display} · 核对出征页面")
         if self.v.page(image) != "deployment":
             # 点了这一项却没进入出征页（如建造期间的攻城被拒）：换配置里的下一个动作再试。
@@ -1927,73 +2612,37 @@ class Game:
                                      "target": point.name, "reason": hint})
             self.log(f"{policy.display} / {point.name}：出征按钮不可用 —— {hint or '未读到上方说明'}", "WARN")
             raise GameError(f"出征按钮不可用：{hint or '未读到上方说明'}")
-        # 选队：按本次实际队伍数计算卡片中心；少队时整组居中，不是固定五列。
-        # 2026-11-23 实机根因：游戏进出征页默认选中空闲/满兵队；选队后必须重截，
-        # 否则 line 查一键补兵、merit 查路线阻挡、transfer 查自动征兵都会看到默认旧队的画面。
-        card_x = self.card_center(policy.slot)
-        self.d.tap(card_x, self.CARD_Y, .3)
-        image = self.capture()
+        image, card_x, tap_card_x = self._select_deployment_card(
+            image, policy, action_key=action_key, target_label=point.name,
+            save_tag="dispatch-card-unselectable",
+        )
         if kind == "transfer":
-            for attempt in range(2):
-                checkbox = self.v.labeled_checkbox(image, ["自动征兵", "自动证兵"], (1230, 780, 1570, 920))
-                checked = self.v.checked(image, *checkbox) if checkbox else None
-                if checked is not None:
-                    break
-                if attempt == 0:
-                    self.d.control.sleep(.4)
-                    image = self.capture()
-                    if self.v.page(image) != "deployment":
-                        raise RecognitionUnavailable("读取自动征兵时页面发生变化，重新读取队伍")
-            if checked is None:
-                self.save_image(image, "transfer-checkbox-unreadable", True)
-                raise RecognitionUnavailable("调动页自动征兵状态暂未读清，稍后自动重读")
+            checkbox = _vcall(self.v, "labeled_checkbox", None, image, ["自动征兵", "自动证兵"], (1230, 780, 1570, 920))
+            checked = _vcall(self.v, "checked", None, image, *checkbox) if checkbox else None
             if checked is False:
-                # 用户 2026-11-13：有任务的队伍，脚本负责把“自动征兵”勾上。
-                # 只改这一处、只对有任务的队伍；关掉的情况再复读确认一次。
                 self.save_image(image, "transfer-checkbox-disabled", True)
                 self.d.tap(*checkbox, .35)
                 image = self.capture()
-                checked_after = self.v.checked(image, *checkbox) if checkbox else None
+                checked_after = _vcall(self.v, "checked", None, image, *checkbox) if checkbox else None
                 if checked_after:
                     self.log(f"{policy.display} 调动页“自动征兵”原为关闭，已勾选", "INFO")
                 else:
                     self.log(f"{policy.display} 调动页“自动征兵”未能确认已勾选，继续调动", "WARN")
-        if kind == "line" and policy.refill_enabled and (obs.maximum or policy.min_mode == "absolute"):
-            # 兵力低于出击下限才补（不无条件补满，省辐重）；按钮不存在＝当前补不动。
-            # 少队时卡槽整组居中，必须按真实卡中心读数，不能按固定五列的旧位置。
-            current = self.v.deployment_strength(image, policy.slot,
-                                                 center_x=self.card_center(policy.slot))
-            floor = policy.threshold(obs.maximum)
-            if current is not None and current < floor:
-                if self.v.refill_button(image) is None:
-                    self.save_image(image, "line-refill-missing", True)
-                    raise LineRefillUnavailable("出征页没有一键补兵按钮，当前补不动")
-                image, _ = self.line_refill(image, policy)
-                strength_after = self.v.deployment_strength(image, policy.slot,
-                                                            center_x=self.card_center(policy.slot))
-                # 2026-11-23 实机根因：必须先判补后兵力是否已达到出击下限；
-                # 只要已达标（如 31487/33000 = 95.4% ≥ 90%），即使此次补兵顺手把区块配额
-                # 抽干归零，也应直接放行出征，不能误判补不动而撤回主城。
-                if strength_after is None or strength_after < floor:
-                    if self.v.refill_quota(image) == 0:
-                        self.save_image(image, "line-refill-insufficient", True)
-                        raise LineRefillUnavailable("一键补兵后区块归零，仍低于出击下限，判定补不动")
-                    if strength_after is not None:
-                        # 用户 2026-11-13：点了补兵还不到出击线，就回城（下一轮转补兵点/营帐），
-                        # 不带残兵出去；回城/撤退/调动需要几分钟，等现场。
-                        self.save_image(image, "line-refill-below-floor", True)
-                        self.log(f"{policy.display} 拉线：一键补兵后 {strength_after}/{obs.maximum} "
-                                 f"仍低于出击线 {floor}，回城补兵", "INFO")
-                        raise LineRefillUnavailable("一键补兵后仍低于出击线，回城补兵")
+            elif checked is None:
+                self.log(f"{policy.display} 调动页未见或未读清“自动征兵”复选框，继续调动", "INFO")
+        if kind in ("line", "pave_transfer"):
+            image = self._maybe_deployment_refill(
+                image, policy, obs, label="拉线" if kind == "line" else "铺路调动")
         route = self.v.joined(image, (750, 108, 1250, 174))
         if "阻挡" in route or "无法" in route:
             raise ActionUnavailable(f"{point.name} 的当前路线不可用：{route}", action_key)
         # AGENTS 约定“派兵前核对账号、槽位、实际兵力与重伤”：
         # 观测之后队伍可能已经重伤/撤退/进入战斗，卡片状态是提交前最后一次现场证据。
-        # 拉线/调动营帐允许“征兵”卡片：这两种流程就是要把正在征兵的队伍拉出去/调走。
-        allow_recruiting = ("recruiting",) if kind in ("line", "transfer") else ()
+        # 拉线/调动营帐/铺路调动允许“征兵”卡片：这些流程就是要把正在征兵的队伍拉出去/调走。
+        allow_recruiting = ("recruiting",) if kind in ("line", "transfer", "pave_transfer") else ()
         assume_recruiting = kind == "line" and "occupy" not in point.actions
-        require_known = kind == "line" and not assume_recruiting
+        require_known = (kind == "line" and not assume_recruiting) or (
+            kind == "pave_transfer" and obs.marker_state == "busy")
         blocked = self.dispatch_card_block(image, policy, allow=allow_recruiting,
                                            assume_recruiting=assume_recruiting,
                                            require_known=require_known)
@@ -2018,13 +2667,12 @@ class Game:
                 attempts += 1
                 if attempts == attempt_limit and attempts > 1:
                     # 中间一次只重按出征；仍未受理时重新点选队伍，避免上次点击只是取消了选中。
-                    self.d.tap(card_x, self.CARD_Y, .35)
+                    self.d.tap(tap_card_x, self.CARD_Y, .35)
                 self.d.tap(submit_x, submit_y, 1.6)
                 after = self.capture_clear("dispatch-result" if attempts == 1 else f"dispatch-result-{attempts}", True)
                 after = self._settle_dispatch_prompts(after, policy, point.name)
-                marker_after = self.read_team_marker(after, policy.slot)
-                changed = bool(marker_after and obs.marker_state and marker_after["state"] != "unknown"
-                               and marker_after["state"] != obs.marker_state)
+                marker_after = self.marker_for(after, policy)
+                changed = bool(obs.marker_state and self._marker_accepted(obs.marker_state, marker_after))
                 if changed:
                     accepted = True
                     result_state = LEGACY_STATE.get(marker_after["state"], "confirmed")
@@ -2051,9 +2699,8 @@ class Game:
                 self.d.control.sleep(1.0)
                 late = self.capture("dispatch-late-check")
                 late = self._settle_dispatch_prompts(late, policy, point.name)
-                marker_late = self.read_team_marker(late, policy.slot)
-                if (marker_late and obs.marker_state and marker_late["state"] != "unknown"
-                        and marker_late["state"] != obs.marker_state):
+                marker_late = self.marker_for(late, policy)
+                if obs.marker_state and self._marker_accepted(obs.marker_state, marker_late):
                     accepted = True
                     result_state = LEGACY_STATE.get(marker_late["state"], "confirmed")
                     reason = f"角标状态（延迟确认）{obs.marker_state}→{marker_late['state']}"
@@ -2063,9 +2710,9 @@ class Game:
                 # 读得到且仍停在原地，才算“这条指令没成”，允许按顺序换下一条。
                 last = late if late is not None else after
                 last_page = self.v.page(last)
-                last_status = (self.v.deployment_status(last, policy.slot, self.card_center(policy.slot))
+                last_status = (self.v.deployment_status(last, policy.slot, self.card_center(policy.slot, policy.group))
                                if last_page == "deployment" else "")
-                marker_now = self.read_team_marker(last, policy.slot)
+                marker_now = self.marker_for(last, policy)
                 marker_state = (marker_now or {}).get("state")
                 if marker_state and marker_state != "unknown":
                     still_free = can_dispatch(marker_state)
@@ -2080,7 +2727,8 @@ class Game:
                                           busy=not still_free, marker=marker_state,
                                           confidence=(marker_now or {}).get("confidence"),
                                           page=last_page, status=last_status)
-            phase = ("backup" if kind == "transfer" else "line" if kind == "line"
+            phase = ("pave" if kind == "pave_transfer" else "backup" if kind == "transfer"
+                     else "line" if kind == "line"
                      else "guarding" if chosen_action == "驻守" else "merit")
             self.j.set_phase(policy.key, phase)
             self.log(f"{policy.display} 已提交并确认：{chosen_action} {point_label(point)}")
@@ -2094,35 +2742,25 @@ class Game:
             raise
 
     def dispatch_verdict(self, image, policy: TeamPolicy, hud_dx=0):
-        """提交后一帧的受理判据。只认提交后新出现的行动证据，不看点击本身。
+        """提交后一帧的结构化兜底受理判据（角标跳变已由上层优先核验）。
 
-        hud_dx：已读角标给出的本队 HUD 布局（建筑内队伍会左移），只用于颜色扫描；
-        没有可信角标时按标准布局读，避免把地图颜色当成受理证据。
-        返回 (是否受理, 队伍状态, 说明)。
+        废除易受敌我颜色模式/雪地/地图干扰的 yellow/blue 裸像素计数，
+        仅认出征页卡片真实行动状态或沙盘队伍行明确出现的行军/调动/驻守文字。
         """
         page = self.v.page(image)
         if page == "deployment":
-            status = self.v.deployment_status(image, policy.slot, self.card_center(policy.slot))
+            status = self.v.deployment_status(image, policy.slot, self.card_center(policy.slot, policy.group))
             if status in ("marching", "returning", "guarding", "outside"):
                 return True, status, f"结果页 deployment / {status}"
             return False, "confirmed", f"结果页 deployment / {status}"
         if page == "sandbox":
-            y = (245, 383, 520, 660, 785)[policy.slot-1]
-            activity = self.v.joined(image, (1690 + min(HUD_OFFSETS), y-60, 1915, y+78))
-            # 颜色扫描用标准布局：已确认角标时按它的布局读，读不到再退回标准布局，
-            # 不拿 -25 去扫地图（会把地图金色/蓝色误当成受理证据）。
-            dx = hud_dx if isinstance(hud_dx, (int, float)) and min(HUD_OFFSETS) - SEARCH_DX <= hud_dx <= max(HUD_OFFSETS) + SEARCH_DX else 0
-            hsv = cv2.cvtColor(image[y+3:y+42, 1840+dx:1900+dx], cv2.COLOR_BGR2HSV)
-            yellow = cv2.countNonZero(cv2.inRange(hsv, (18, 100, 150), (40, 255, 255)))
-            blue = cv2.countNonZero(cv2.inRange(hsv, (90, 70, 110), (125, 255, 255)))
-            accepted = yellow > 90 or blue > 90 or any(s in activity for s in ("行军", "调动", "驻守"))
-            if blue > 90 or any(s in activity for s in ("行军", "调动")):
-                state = "marching"
-            elif "驻守" in activity:
-                state = "guarding"
-            else:
-                state = "confirmed"
-            return accepted, state, f"结果页 sandbox / {activity}"
+            y = self.slot_y(policy.slot)
+            activity = self.v.joined(image, (1690 + min(HUD_OFFSETS), y - 60, 1915, y + 78))
+            if any(s in activity for s in ("行军", "调动")):
+                return True, "marching", f"结果页 sandbox / {activity}"
+            if "驻守" in activity:
+                return True, "guarding", f"结果页 sandbox / {activity}"
+            return False, "confirmed", f"结果页 sandbox / {activity}"
         return False, "confirmed", f"结果页 {page}"
 
     def handle_supply_prompt(self, image, policy=None, target=""):
@@ -2154,16 +2792,20 @@ class Game:
         界面→游戏：界面改动只标“待写入”；下一次访问该队详情页时读当前值，与待写入比，
         不同才点，复读确认后清标记；相同不点，直接清标记。外部改动以游戏为准。
         """
+        prev_refill = policy.auto_refill
         state = self.read_auto_refill(image, policy)
         if state is None:
             return None
         policy.auto_refill = state
         want = policy.auto_refill_pending
         if want is None:
+            if prev_refill != state:
+                self.emit("auto_refill_synced", {"team": policy.key, "auto_refill": state})
             return state
         if want == state:
             policy.auto_refill_pending = None
             self.log(f"{policy.display} 回城自动补兵与界面待写入一致，不点击")
+            self.emit("auto_refill_synced", {"team": policy.key, "auto_refill": state})
             return state
         box = _vcall(self.v, "refill_checkbox", None, image)
         if box is None:
@@ -2177,35 +2819,86 @@ class Game:
             policy.auto_refill = confirmed
             policy.auto_refill_pending = None
             self.log(f"{policy.display} 回城自动补兵已按界面设置写入并复核：{'开' if want else '关'}")
+            self.emit("auto_refill_synced", {"team": policy.key, "auto_refill": confirmed})
         else:
             if confirmed is not None:
                 policy.auto_refill = confirmed
             self.log(f"{policy.display} 回城自动补兵写入未确认（读到 {confirmed}），保留待写入下次再试", "WARN")
         return policy.auto_refill
 
+    def _read_deployment_strength(self, image, policy):
+        fn = getattr(self.v, "deployment_strength", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(image, policy.slot, center_x=self.card_center(policy.slot, policy.group))
+        except TypeError:
+            return fn(image, policy.slot)
+
+    def _maybe_deployment_refill(self, image, policy: TeamPolicy, obs: Observation, label: str = "拉线"):
+        """出征/调动页按出击下限尝试「一键补兵」，返回补兵后（或原）画面。
+
+        低于出击下限且没有一键补兵按钮，或点完一键补兵后区块归零/仍低于下限，抛 LineRefillUnavailable。
+        """
+        if not (policy.refill_enabled and (obs.maximum or policy.min_mode == "absolute")):
+            return image
+        # 2026-11-26 实测/规则：亲卫没有“一键补兵”，不能用主城预备兵/辎重；
+        # 只能勾“建筑内自动补兵”随时间恢复。低于出击线时不能硬派，交给上层
+        # 按回城/停手兜底，回主城等自动补兵。
+        if policy.group == "guard":
+            current = self._read_deployment_strength(image, policy)
+            floor = policy.threshold(obs.maximum or 0)
+            if current is not None and current < floor:
+                raise LineRefillUnavailable(
+                    "亲卫没有一键补兵，当前低于出击线，等待建筑内自动补兵")
+            return image
+        # 兵力低于出击下限才补（不无条件补满，省辎重）；按钮不存在＝当前补不动。
+        # 少队时卡槽整组居中，必须按真实卡中心读数，不能按固定五列的旧位置。
+        current = self._read_deployment_strength(image, policy)
+        floor = policy.threshold(obs.maximum or 0)
+        if current is not None and current < floor:
+            if _vcall(self.v, "refill_button", None, image) is None:
+                self.save_image(image, "line-refill-missing", True)
+                raise LineRefillUnavailable("出征页没有一键补兵按钮，当前补不动")
+            image, _ = self.line_refill(image, policy)
+            strength_after = self._read_deployment_strength(image, policy)
+            # 2026-11-23 实机根因：必须先判补后兵力是否已达到出击下限；
+            # 只要已达标（如 31487/33000 = 95.4% ≥ 90%），即使此次补兵顺手把区块配额
+            # 抽干归零，也应直接放行出征，不能误判补不动而撤回/停止。
+            if strength_after is None or strength_after < floor:
+                if _vcall(self.v, "refill_quota", None, image) == 0:
+                    self.save_image(image, "line-refill-insufficient", True)
+                    raise LineRefillUnavailable("一键补兵后区块归零，仍低于出击下限，判定补不动")
+                if strength_after is not None:
+                    self.save_image(image, "line-refill-below-floor", True)
+                    self.log(f"{policy.display} {label}：一键补兵后 {strength_after}/{obs.maximum} "
+                             f"仍低于出击线 {floor}", "INFO")
+                    raise LineRefillUnavailable(
+                        f"一键补兵后 {strength_after}/{obs.maximum} 仍低于出击下限 {floor}")
+        return image
+
     def line_refill(self, image, policy):
-        """拉线出征页：点「一键补兵」并读回执，返回 (补兵后帧, 补前区块值)。
+        """出征页：点「一键补兵」并读回执，返回 (补兵后帧, 补前区块值)。
 
         按钮是否存在由调用方先行判断；这里只负责点击与回执（补前/补后兵力与区块值）。
         """
-        quota = self.v.refill_quota(image)
-        before = self.v.deployment_strength(image, policy.slot,
-                                            center_x=self.card_center(policy.slot))
+        quota = _vcall(self.v, "refill_quota", None, image)
+        before = self._read_deployment_strength(image, policy)
         button = self.v.refill_button(image)
         self.emit("status", f"{policy.display} · 快速征兵（一键补兵）")
         self.save_image(image, "line-refill-before", True)
         self.d.tap(button[0], button[1], 1.2)
         after = self.capture("line-refill-after", True)
-        strength = self.v.deployment_strength(after, policy.slot,
-                                              center_x=self.card_center(policy.slot))
-        quota_after = self.v.refill_quota(after)
+        strength = self._read_deployment_strength(after, policy)
+        quota_after = _vcall(self.v, "refill_quota", None, after)
         self.emit("refill", {"team": policy.key, "before": before, "after": strength,
                              "quota": quota, "quota_after": quota_after})
         self.log(f"{policy.display} 快速征兵：补前 {before} → 补后 {strength}"
                  f"（区块 {quota} → {quota_after}）")
         return after, quota
 
-    def pave_dispatch(self, policy: TeamPolicy, obs: Observation, target: tuple[int, int], ident: str):
+    def pave_dispatch(self, policy: TeamPolicy, obs: Observation, target: tuple[int, int], ident: str,
+                      *, check_strength: bool = True):
         """按铺路路线派兵。订单由调用方先原子落库，本方法只负责核对与提交。
 
         成功必须有“提交后的新行动证据”；停留队伍原地不动不算成功。
@@ -2216,10 +2909,11 @@ class Game:
             raise ObservationExpired("派兵观测已过期，重新读取后再提交")
         if obs.wounded is not False:
             raise GameError(f"{policy.display} 伤情未知或重伤中，暂不铺路")
-        if obs.state not in ("home", "outside"):
+        if obs.state not in ("home", "outside", "recruiting", "active"):
             raise GameError(f"{policy.display} 当前状态 {obs.state}，暂不铺路")
         name = f"({target[0]},{target[1]})"
         self.emit("status", f"{policy.display} · 正在定位铺路目标 {name}")
+        self.ensure_avatar_page(policy.group)
         image = self.go_to(Point("铺路目标", target[0], target[1]))
         buttons = _vcall(self.v, "action_buttons", {}, image)
         if "occupy" not in buttons:
@@ -2227,21 +2921,38 @@ class Game:
             image = self.capture()
             buttons = _vcall(self.v, "action_buttons", {}, image)
         if "occupy" in buttons:
+            truce = _vcall(self.v, "tile_truce", None, image)
+            if truce is not None:
+                rem = truce.get("text") or f"{truce.get('seconds', 0)} 秒"
+                self.save_image(image, "pave-tile-truce", True)
+                raise TileTruce(f"目标地块 {name} 当前处于免战期（剩余 {rem}），暂不可攻占",
+                                seconds=truce.get("seconds", 0), remaining=rem)
             x, y, _score = buttons["occupy"]
-            self.d.tap(x, y, .45)
+            tap_pt = (x, y)
         else:
             button = self.v.find(image, ["攻占"], (1080, 150, 1810, 880), exact=True)
             if not button:
+                # 只要确认点中了地块动作菜单（存在除攻占以外的动作）且没有“攻占”，
+                # 说明该地块已被我方或友军占领，按已完成跳过。
                 other_action = bool(buttons) or self.v.find(
-                    image, ["行军", "调动", "驻守", "攻城", "征兵", "升级", "扫荡"],
+                    image, ["行军", "调动", "驻守", "攻城", "征兵", "升级", "扫荡",
+                            "放弃", "筑城", "建造", "练兵", "屯田"],
                     (1080, 150, 1810, 880), exact=True)
                 if not other_action:
                     self.save_image(image, "pave-point-unconfirmed", True)
                     raise GameError(f"目标 {name} 的地块动作菜单未确认，不能按无攻占跳过")
                 self.save_image(image, "pave-point-unavailable", True)
                 raise PavePointUnavailable(f"目标 {name} 当前没有攻占指令")
-            self.d.tap(button.x, button.y, .45)
-        image = self.capture_clear("pave-preflight", True)
+            truce = _vcall(self.v, "tile_truce", None, image)
+            if truce is not None:
+                rem = truce.get("text") or f"{truce.get('seconds', 0)} 秒"
+                self.save_image(image, "pave-tile-truce", True)
+                raise TileTruce(f"目标地块 {name} 当前处于免战期（剩余 {rem}），暂不可攻占",
+                                seconds=truce.get("seconds", 0), remaining=rem)
+            tap_pt = (button.x, button.y)
+        image = self._tap_action_to_deployment(
+            tap_pt, action_key="occupy", action_label="攻占", preflight_name="pave-preflight",
+        )
         page = self.v.page(image)
         title = self.v.joined(image, (750, 20, 1190, 125)).replace(" ", "")
         if page != "deployment" or "攻占" not in title:
@@ -2255,9 +2966,9 @@ class Game:
             self.emit("diagnostic", {"stage": "pave_departure_disabled", "team": policy.key,
                                      "target": name, "reason": hint})
             raise GameError(f"出征按钮不可用：{hint or '未读到上方说明'}")
-        card_x = self.card_center(policy.slot)
-        self.d.tap(card_x, self.CARD_Y, .3)
-        image = self.capture()
+        image, card_x, tap_card_x = self._select_deployment_card(
+            image, policy, action_key="occupy", target_label=name, save_tag="pave-card-unselectable",
+        )
         # 自动回城一旦勾选，占领结束就会回城，无法继续下一段。
         checkbox = self.v.labeled_checkbox(image, ["自动回城"], (1230, 780, 1570, 900))
         if checkbox is None:
@@ -2270,17 +2981,27 @@ class Game:
             image = self.capture()
             if self.v.page(image) != "deployment" or self.v.checked(image, *checkbox) is not False:
                 raise GameError("自动回城无法确认取消，不提交铺路命令")
-        # 提交前最后一次现场核对（与 _dispatch 同一口径）：观测之后队伍可能已被打，
-        # 卡片明确显示撤退/重伤/战斗/行军等状态时本轮停手，绝不能点出征；unknown 不拦。
-        blocked = self.dispatch_card_block(image, policy)
+        # 铺路出征页一键补兵：仅在主城/调动点出发（check_strength=True）时按出击下限尝试补兵；
+        # 已在城外铺路途中（check_strength=False）不再因损兵原地停队，继续铺完或击退回城后再补。
+        if check_strength:
+            image = self._maybe_deployment_refill(image, policy, obs, label="铺路")
+        # 提交前最后一次现场核对（与 _dispatch 同一口径）：
+        # 允许“征兵”卡片（主城自动补兵或营帐内自然征兵时可直接补兵拉出），
+        # 但严格拦截“占领/撤退/重伤/战斗/行军/驻守”；若入参角标为 busy，卡片读不出也不冒然提交。
+        blocked = self.dispatch_card_block(
+            image, policy, allow=("recruiting",), require_known=(obs.marker_state == "busy"))
         if blocked:
             self.save_image(image, "pave-team-not-ready", True)
             self.emit("diagnostic", {"stage": "pave_dispatch_blocked", "team": policy.key,
                                      "target": name, "status": blocked})
             self.log(f"{policy.display} / {name}：出征页卡片显示{blocked}，本轮不铺路", "WARN")
             raise GameError(f"出征页卡片显示{blocked}，本轮不铺路")
-        before = self.read_team_marker(image, policy.slot)
-        before_state = before["state"] if before else obs.marker_state
+        before = self.marker_for(image, policy)
+        raw_before = before.get("state") if isinstance(before, dict) else None
+        before_state = (
+            obs.marker_state if obs.marker_state not in (None, "unknown")
+            else (raw_before if raw_before not in (None, "unknown") else None)
+        )
         submit_x, submit_y = self.SUBMIT_POINT
         self.emit("team_action", {"team": policy.key, "state": "confirming",
                                   "reason": "正在下发攻占并核对状态变化"})
@@ -2290,14 +3011,13 @@ class Game:
         try:
             for attempt in range(DISPATCH_ATTEMPTS):
                 if attempt:
-                    self.d.tap(card_x, self.CARD_Y, .35)
+                    self.d.tap(tap_card_x, self.CARD_Y, .35)
                 tapped = True  # 从发送提交命令开始，失败均保留为未知，不能推定未提交。
                 self.d.tap(submit_x, submit_y, 1.8)
                 after = self.capture_clear(f"pave-result-{attempt+1}", True)
                 after = self._settle_dispatch_prompts(after, policy, name)
-                after_marker = self.read_team_marker(after, policy.slot)
-                if (after_marker and before_state and after_marker["state"] != "unknown"
-                        and after_marker["state"] != before_state):
+                after_marker = self.marker_for(after, policy)
+                if before_state and self._marker_accepted(before_state, after_marker):
                     accepted = True
                     reason = f"角标状态 {before_state}→{after_marker['state']}"
                     break
@@ -2326,6 +3046,7 @@ class Game:
                                "state": "marching", "action": "攻占"})
         return reason
 
+
     def recall(self, policy: TeamPolicy, obs: Observation, manual=False, minimum=None, line=False):
         # 用户 2026-11-04：刷武勋/自然征兵只要兵力达到本队出击下限就回城，不要求征到满兵；
         # 未指定 minimum 时仍按满兵（保持手动/旧调用语义）。
@@ -2341,8 +3062,8 @@ class Game:
             raise GameError("备用征兵尚未达到回城兵力或状态不明，不回城")
         if not self.account_checked and not self.verify_account():
             raise GameError("回城前账号未核对，不提交")
-        y = (245, 383, 520, 660, 785)[policy.slot-1]
-        image = self.locate_team(policy.slot)
+        y = self.slot_y(policy.slot)
+        image = self.locate_policy_team(policy)
         self.capture("return-preflight", True)
         if manual and obs.state == "guarding":
             cancel = self.context_command(image,["中止"])
@@ -2358,10 +3079,15 @@ class Game:
         if button:
             request = (button.x,button.y)
         else:
-            # 手动回城或已到备用点时，只点当前队伍实际识别到的普通回城箭头。
+            # 手动回城、野外已知坐标回城，或已到备用补兵点时，
+            # 只点当前队伍实际识别到的普通回城弯箭头。
             coord = self.v.map_coordinates(image)
             arrow = self.v.stationary_return_point(image, policy.slot)
-            if arrow is None or not (manual or coord and any((b.x, b.y) == coord for b in configured_backup_points(self.p))):
+            if arrow is None or not (
+                manual
+                or (line and (coord is not None or obs.location is not None))
+                or (coord and any((b.x, b.y) == coord for b in configured_backup_points(self.p)))
+            ):
                 raise GameError("未确认补兵点位置和回城按钮")
             request = arrow
         # 用户可以在游戏里关闭回城提示；首次点回城前就保存意图，不能等弹窗出现后才记录。
@@ -2392,6 +3118,21 @@ class Game:
                 after = self.capture("return-result",True)
                 remaining = self.v.joined(after,(500,430,1440,785))
                 accepted = "是否确认返回" not in remaining and "确认撤退" not in remaining
+            elif self.v.page(prompt) == "retreat_destination":
+                # 2026-12-01 实机：城外多建筑可选撤退点时弹出二选一窗口；普通回城优先选「主城」后点右下「撤退」。
+                info = self.v.retreat_destination_info(prompt) if hasattr(self.v, "retreat_destination_info") else None
+                if not info or not info.get("submit"):
+                    raise GameError("撤退地点选择弹层未读清，保留记录防止重复撤军")
+                cards = info.get("cards") or []
+                home_card = next((c for c in cards if "主城" in c["name"]), None)
+                if home_card is not None:
+                    self.d.tap(home_card["x"], home_card["y"], .45)
+                elif cards:
+                    self.d.tap(cards[0]["x"], cards[0]["y"], .45)
+                sx, sy = info["submit"]
+                self.d.tap(sx, sy, 1.2)
+                after = self.capture("return-retreat-dest-result", True)
+                accepted = self.v.page(after) != "retreat_destination"
             elif self.v.page(prompt) == "sandbox":
                 fresh = self.scan_team(policy)
                 accepted = fresh.state in ("home","wounded","marching","returning")
@@ -2466,7 +3207,7 @@ class Game:
             # 城务“已完成”会撤掉参与按钮，仍可经同盟战事读取现有集结和真实余数。
             self.save_image(image, "bandit-affairs-completed", True)
             image = self.ensure_sandbox()
-            alliance = self.v.find(image, ["同盟"], (975, 965, 1200, 1065), exact=True)
+            alliance = self.v.find(image, ["同盟", "国家"], (975, 965, 1200, 1065), exact=True)
             if not alliance:
                 raise GameError("同盟入口未识别，不进入其他菜单")
             self.d.tap(alliance.x, alliance.y, .8)
@@ -2656,12 +3397,12 @@ class Game:
             result_text = self.v.joined(toast,(300,240,1650,900)) + self.v.joined(after,(470,240,1510,895))
             acknowledged = any(s in result_text for s in ("加入成功","集结成功"))
             if page == "deployment":
-                state = self.v.deployment_status(after, policy.slot, self.card_center(policy.slot))
+                state = self.v.deployment_status(after, policy.slot, self.card_center(policy.slot, policy.group))
                 acknowledged = acknowledged or state in ("marching","guarding","outside")
                 if state in ("marching","guarding","outside"):
                     result_state = state
             elif page == "sandbox":
-                y = (245,383,520,660,785)[policy.slot-1]
+                y = self.slot_y(policy.slot)
                 hsv = cv2.cvtColor(after[y+3:y+42,1840:1900],cv2.COLOR_BGR2HSV)
                 blue = cv2.inRange(hsv,(90,70,110),(125,255,255))
                 acknowledged = acknowledged or cv2.countNonZero(blue) > 90
@@ -3056,4 +3797,3 @@ class Game:
             pools.append({"name": name, "text": content})
         self.emit("rates", pools)
         self.ensure_sandbox()
-

@@ -21,19 +21,19 @@ ASSETS = Path(__file__).resolve().parents[1] / "sanmou_assistant" / "assets"
 # ---------- 沙盘页型判据 ----------
 
 def test_sandbox_hud_uses_bottom_bar_and_xunfang_only():
-    bottom = "武将 | 同盟 | 职业 | 证战"
-    assert sandbox_hud(bottom, True)
+    for label in ("武将", "同盟", "国家", "职业", "征战", "证战"):
+        assert sandbox_hud(label, True)
+    assert sandbox_hud("武将 | 盟 | 国家 | 职业 | 证战 | 寻访", True)
 
 
 def test_sandbox_hud_ignores_the_top_resource_bar():
     """顶部读到什么都无所谓；看不到寻访徽记就不是沙盘。"""
-    bottom = "武将 | 同盟 | 职业"
-    assert not sandbox_hud(bottom, False)
+    assert not sandbox_hud("武将 | 同盟 | 职业 | 征战", False)
+    assert not sandbox_hud("城池 | 战功 | 同盟 | 个人", False)
 
 
 def test_sandbox_hud_rejects_non_map_pages():
-    assert not sandbox_hud("城池 | 战没 | 同盟 | 个人", True)          # 地图沙盘左侧筛选
-    assert not sandbox_hud("武将 | 同盟", True)                        # 缺“职业/征战”
+    assert not sandbox_hud("城池 | 战没 | 个人", True)
     assert not sandbox_hud("", True)
 
 

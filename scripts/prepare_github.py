@@ -14,6 +14,8 @@ ROOT_FILES = ("README.md", "pyproject.toml", "run_assistant.py", "requirements-r
 MAPPING_FILE = "artifacts/release-anonymization.local.json"
 
 
+
+
 def load_mapping(*, allow_no_anonymization: bool) -> dict:
     """本机脱敏映射缺失时默认失败，避免无声降级；只有已脱敏公开源码/CI 才允许显式跳过。"""
     mapping_file = ROOT / MAPPING_FILE
@@ -53,7 +55,8 @@ def export(output: Path, *, allow_no_anonymization: bool = False) -> dict:
     def copy(path: Path, relative: Path | str | None = None):
         if path.is_symlink() or not path.is_file():
             raise RuntimeError(f"Expected a regular product file: {path}")
-        target = output / (relative or path.relative_to(ROOT))
+        rel_path = Path(relative) if relative is not None else path.relative_to(ROOT)
+        target = output / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
         content = path.read_bytes()
         if path.suffix in TEXT:
@@ -83,7 +86,7 @@ def export(output: Path, *, allow_no_anonymization: bool = False) -> dict:
     docs = ("09-user-guide.md", "AGENT-GUIDE.md", "ROADMAP.md", "guide.css")
     for name in dict.fromkeys(docs):
         copy(ROOT / "docs" / name)
-    # 公开仓库保留 0.8.1（公开仓库起点）以后的全部发行说明：
+    # 公开仓库保留 0.8.1（公开仓库起点）以后的全部公开正式发行说明：
     # 只列到当前版本会在下次发布时把上一版说明删掉；更早的版本没有公开过，不导入。
     def version_key(path: Path) -> tuple[int, ...]:
         try:
@@ -91,8 +94,10 @@ def export(output: Path, *, allow_no_anonymization: bool = False) -> dict:
         except (IndexError, ValueError):
             return ()
 
-    releases = [path for path in sorted((ROOT / "docs").glob("RELEASE-*.md"))
-                if version_key(path) >= (0, 8, 1)]
+    releases = [
+        path for path in sorted((ROOT / "docs").glob("RELEASE-*.md"))
+        if version_key(path) >= (0, 8, 1)
+    ]
     if not any(path.name == f"RELEASE-{__version__}.md" for path in releases):
         raise RuntimeError(f"Missing release notes for {__version__}: docs/RELEASE-{__version__}.md")
     for path in releases:

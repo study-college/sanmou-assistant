@@ -9,16 +9,17 @@ import math
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 import cv2
 from PySide6.QtCore import Qt, QTimer, Signal, QItemSelectionModel, QByteArray
 from PySide6.QtGui import QImage, QPixmap, QFont, QDesktopServices, QColor, QBrush
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QCheckBox, QComboBox, QSpinBox, QLineEdit, QFormLayout, QVBoxLayout, QHBoxLayout, QGridLayout, QStackedWidget, QListWidget, QListWidgetItem, QDialog, QDialogButtonBox, QTableWidget, QTableWidgetItem, QHeaderView, QFrame, QFileDialog, QMessageBox, QPlainTextEdit, QScrollArea, QSplitter, QAbstractItemView, QMenu, QTabWidget, QRadioButton, QInputDialog)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QLabel, QPushButton, QCheckBox, QComboBox, QSpinBox, QLineEdit, QFormLayout, QVBoxLayout, QHBoxLayout, QGridLayout, QStackedWidget, QListWidget, QListWidgetItem, QDialog, QDialogButtonBox, QTableWidget, QTableWidgetItem, QHeaderView, QFrame, QFileDialog, QMessageBox, QPlainTextEdit, QScrollArea, QSplitter, QAbstractItemView, QMenu, QTabWidget, QTabBar, QRadioButton, QInputDialog)
 
 from . import __version__
 from .models import (Profile, Point, TeamPolicy, PaveRoute, pave_label, pave_summary,
-                     team_label, STATES, ACTION_NAMES, atomic_json, data_directory)
+                     point_label, team_label, STATES, ACTION_NAMES, atomic_json, data_directory)
 from .team_states import display_label
 from .locations import SharedAddress, parse_addresses, single_address
 from .target_ops import (DEFAULT_LINE_ACTIONS, DEFAULT_MERIT_ACTIONS, format_targets_brief,
@@ -98,6 +99,7 @@ QTabWidget::pane { border:1px solid #e5eaf2; border-radius:8px; background:white
 QTabBar::tab { background:transparent; padding:8px 18px; color:#6c7c92; border:0; }
 QTabBar::tab:selected { color:#1c3f74; font-weight:600; border-bottom:2px solid #3167d5; }
 QTabBar::tab:hover { color:#3167d5; }
+QTabBar#overviewLogTabs::tab { padding:4px 10px; font-size:12px; }
 QPushButton#disclosure { background:transparent; border:0; color:#5b7ba8; text-align:left; padding:2px 0; font-size:12px; }
 QPushButton#disclosure:hover { color:#3167d5; }
 QLabel#disclosureBody { color:#74839a; font-size:12px; padding:7px 10px; background:#f6f8fc; border-radius:6px; }
@@ -274,8 +276,8 @@ class QuickTargetDialog(QDialog):
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("拉线目标（反复拉线/驻守/攻城）", "line")
         self.mode_combo.addItem("武勋目标（刷武勋战场）", "merit")
-        has_line = any(t.group == "main" and t.role == "line" for t in profile.teams)
-        has_merit = any(t.group == "main" and t.role == "merit" for t in profile.teams)
+        has_line = any(t.role == "line" for t in profile.teams)
+        has_merit = any(t.role == "merit" for t in profile.teams)
         default_mode = "line" if has_line or not has_merit else "merit"
         self.mode_combo.setCurrentIndex(0 if default_mode == "line" else 1)
         form.addRow("目标类型", self.mode_combo)
@@ -372,18 +374,30 @@ class QuickTargetDialog(QDialog):
 
 
 class PaveRouteDialog(QDialog):
-    """铺路路线编辑器：粘贴游戏地址即可生成有序坐标，和地点优先级一样可上下调整。"""
+    """铺路路线编辑器：支持设置可选调动点与有序铺路坐标。"""
 
     def __init__(self, points, parent=None, options=None):
         super().__init__(parent)
         self.setWindowTitle("编辑铺路路线")
-        self.resize(620, 540)
+        self.resize(620, 580)
         layout = QVBoxLayout(self)
         tip = QLabel("列表从上到下就是铺路顺序，脚本到达一个点并停留后才派下一段。\n"
                      "可直接粘贴游戏地址：空地(200,200)空地(300,300)；或写坐标：200,200; 300,300。")
         tip.setWordWrap(True)
         layout.addWidget(tip)
         options = options or {}
+        self._rally_point = options.get("rally_point")
+        rally_row = QHBoxLayout()
+        rally_row.addWidget(QLabel("调动点（可选）"))
+        rally_text = (SharedAddress(self._rally_point.expected_name or self._rally_point.name,
+                                    self._rally_point.x, self._rally_point.y).text()
+                      if isinstance(self._rally_point, Point) else "")
+        self.rally = PasteLineEdit(rally_text)
+        self.rally.setPlaceholderText("营帐/城池地址，如 营帐(120,210)；留空则直接从主城或当前位置出发")
+        rally_row.addWidget(self.rally, 1)
+        rally_row.addWidget(button("粘贴识别", self.paste_rally_from_clipboard))
+        rally_row.addWidget(button("清除", self.clear_rally))
+        layout.addLayout(rally_row)
         self.list = QListWidget()
         for point in points:
             self.add_entry(point)
@@ -411,6 +425,52 @@ class PaveRouteDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    @staticmethod
+    def _parse_rally_text(text: str) -> Optional[Point]:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return None
+        try:
+            addr = single_address(cleaned)
+        except ValueError:
+            match = re.fullmatch(r"\(?\s*(\d{1,4})\s*[,，、]\s*(\d{1,4})\s*\)?", cleaned)
+            if not match:
+                raise ValueError("调动点请填写游戏分享地址（例如 营帐(120,210)）或坐标（例如 120,210）")
+            x, y = int(match[1]), int(match[2])
+            if not (0 <= x <= 3000 and 0 <= y <= 3000):
+                raise ValueError("调动点坐标须在 0～3000 之间")
+            return Point(name=f"调动点 ({x},{y})", x=x, y=y, expected_name="", enabled=True)
+        name = addr.name or f"调动点 ({addr.x},{addr.y})"
+        return Point(name=name, x=addr.x, y=addr.y, expected_name=addr.name, enabled=True)
+
+    def paste_rally_from_clipboard(self):
+        text = (clipboard_text() or "").strip() or self.rally.text().strip()
+        if not text:
+            return
+        try:
+            point = self._parse_rally_text(text)
+        except ValueError as exc:
+            QMessageBox.warning(self, "调动点无法识别", str(exc))
+            return
+        self._rally_point = point
+        self.rally.setText(SharedAddress(point.expected_name or point.name, point.x, point.y).text() if point else "")
+
+    def clear_rally(self):
+        self._rally_point = None
+        self.rally.clear()
+
+    def accept(self):
+        text = self.rally.text().strip()
+        if not text:
+            self._rally_point = None
+        else:
+            try:
+                self._rally_point = self._parse_rally_text(text)
+            except ValueError as exc:
+                QMessageBox.warning(self, "调动点无法识别", str(exc))
+                return
+        super().accept()
+
     def add_entry(self, point):
         name = point[2] if len(point) > 2 and isinstance(point[2], str) else ""
         entry = QListWidgetItem(pave_label([int(point[0]), int(point[1]), name]))
@@ -418,7 +478,7 @@ class PaveRouteDialog(QDialog):
         self.list.addItem(entry)
 
     def options(self):
-        return {}
+        return {"rally_point": self._rally_point}
 
     def add_pasted(self):
         if self.add_text(self.paste.text().strip()):
@@ -614,10 +674,12 @@ class Window(QMainWindow):
         self.pave_progress = {}
         # 最近一次检测到的实际主队槽位；None 表示本次任务还没读过。
         self.team_slots = None
+        self.guard_team_slots = None
         self.latest_evidence = ""
         self.latest_mark = None
         self.paused = False
         self.close_requested = False
+        self._suppress_auto_save = True
         config_error = ""
         if account:
             try:
@@ -721,6 +783,7 @@ class Window(QMainWindow):
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav.setCurrentRow(0)
         self.fill_tables()
+        self._suppress_auto_save = False
         self.live_timer = QTimer(self)
         self.live_timer.setInterval(1000)
         self.live_timer.timeout.connect(self.refresh_live)
@@ -844,7 +907,6 @@ class Window(QMainWindow):
         saved = self.saved_widths("live", self.live_columns)
         for i, w in enumerate(saved or self.live_columns):
             self.live.setColumnWidth(i, w)
-        self.live_fit_pending = False
         self.width_save_timer = QTimer(self)
         self.width_save_timer.setSingleShot(True)
         self.width_save_timer.setInterval(400)
@@ -852,6 +914,7 @@ class Window(QMainWindow):
         header.sectionResized.connect(lambda *a: self.width_save_timer.start())
         self.live.setMinimumHeight(140)
         self.live.verticalHeader().setDefaultSectionSize(34)
+        self.live.cellClicked.connect(self._on_live_row_clicked)
 
         # 上下分区可拖动：队伍表、画面、日志按窗口大小自由分配，不再用固定高度留白。
         split = QSplitter(Qt.Orientation.Vertical)
@@ -866,13 +929,25 @@ class Window(QMainWindow):
         self.preview.setMinimumSize(140, 70)
         inner.addWidget(self.preview, 1)
         lower.addWidget(f)
-        f, inner = card("实时日志")
-        f.setToolTip("本次任务的最新进度；重新启动任务时清空显示")
+        f, inner = card("分队实时日志")
+        f.setToolTip("按工作队伍分标签展示本次实时日志；完整流水请看「日志与诊断」")
+        self.overview_log_tabs = QTabBar()
+        self.overview_log_tabs.setObjectName("overviewLogTabs")
+        self.overview_log_tabs.setExpanding(False)
+        self.overview_log_tabs.setUsesScrollButtons(True)
+        self.overview_log_tabs.setDrawBase(False)
+        self.overview_log_tabs.currentChanged.connect(self._on_overview_log_tab_changed)
+        inner.addWidget(self.overview_log_tabs)
         self.recent_events = QListWidget()
         self.recent_events.setObjectName("recentEvents")
         self.recent_events.setWordWrap(True)
         self.recent_events.setMinimumHeight(70)
         self.event_history = []
+        self.team_event_histories = {}
+        self._overview_log_tab_specs = []
+        self._overview_log_user_picked = False
+        self._overview_log_selected = None
+        self.refresh_overview_log_tabs()
         inner.addWidget(self.recent_events, 1)
         log_actions = QHBoxLayout()
         self.overview_follow = QCheckBox("跟随最新")
@@ -919,17 +994,6 @@ class Window(QMainWindow):
             return [max(40, int(w)) for w in widths]
         except (TypeError, ValueError):
             return None
-
-    def fit_live_columns(self):
-        """首次打开时把剩余宽度补给最后一列，避免右侧留白；用户拖过以后不再自动改动。"""
-        if not self.live_fit_pending:
-            return
-        self.live_fit_pending = False
-        viewport = self.live.viewport().width()
-        total = sum(self.live.columnWidth(i) for i in range(self.live.columnCount()))
-        if viewport > total + 40:
-            last = self.live.columnCount() - 1
-            self.live.setColumnWidth(last, self.live.columnWidth(last) + viewport - total)
 
     def save_widths(self, name, widget):
         """拖动结束后防抖保存，不因为每一像素拖动都写盘。"""
@@ -1019,7 +1083,7 @@ class Window(QMainWindow):
         header.setStretchLastSection(True)
         header.setMinimumSectionSize(44)
         self.team_table.verticalHeader().setDefaultSectionSize(46)
-        for i, w in enumerate((52, 100, 360, 105, 100, 62, 62, 86, 108)):
+        for i, w in enumerate((52, 100, 415, 105, 100, 62, 62, 86, 108)):
             self.team_table.setColumnWidth(i, w)
         self.track_widths("teams", self.team_table)
         f, inner = card("队伍安排", "刷武勋目标与备用征兵点填在“目标与铺路 → 武勋目标”；拉线目标与拉线征兵点填在“拉线目标”；不用的队伍可在运行总览里隐藏")
@@ -1031,7 +1095,9 @@ class Window(QMainWindow):
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.collapsible(layout, "亲卫与派兵核对",
-                         "亲卫自动出征尚未开放，亲卫队暂不参与任务。百分比按当前最大兵力向上取整，"
+                         "亲卫队与主城队伍同级，按本次实际拥有的 1～3 支参与任务。亲卫不能用辎重/主城预备兵，"
+                         "也不能讨伐；必须先开启游戏里的“建筑内自动补兵”，回主城或调动点后慢慢补，"
+                         "出征页没有一键补兵，脚本也不会替你开关这个设置。百分比按当前最大兵力向上取整，"
                          "例如 33000 × 90% = 29700。每次派兵核对槽位、兵力和重伤；"
                          "未知字段显示待识别，不按满兵处理。")
 
@@ -1040,15 +1106,14 @@ class Window(QMainWindow):
         row = QHBoxLayout(holder)
         row.setContentsMargins(6, 0, 4, 0)
         row.setSpacing(8)
-        if t.group != "main":
-            label = QLabel("暂不参与")
-            label.setObjectName("muted")
-            row.addWidget(label)
-            row.addStretch()
-            return holder
-        for role, text in (("merit", "刷武勋"), ("bandits", "讨贼"), ("pave", "铺路"), ("line", "拉线"), ("idle", "空闲")):
+        # 2026-11-26：亲卫与主队同级，任务选项一致；游戏本身不允许亲卫讨伐，
+        # 选到“讨贼”时运行日志会提示并跳过，不在配置层另设门槛。
+        role_options = (("merit", "刷武勋"), ("bandits", "讨贼"), ("pave", "铺路"), ("line", "拉线"), ("idle", "空闲"))
+        for role, text in role_options:
             button = QRadioButton(text)
             button.setProperty("role", role)
+            if t.group == "guard" and role == "bandits":
+                button.setToolTip("游戏不允许亲卫执行讨伐（讨贼）；选到本项时运行只提示并跳过该队")
             button.clicked.connect(lambda checked=False, row=r, role=role: self.team_role_clicked(row, role))
             row.addWidget(button)
         row.addStretch()
@@ -1057,14 +1122,13 @@ class Window(QMainWindow):
     def team_available(self, t):
         """这支队伍本次是否真的存在，能不能在界面里设置/使用。
 
-        启动确认前（team_slots 还没读到）不拦，避免第一次打开什么都不能配；
-        读到部队清单后，没有的主城槽位和亲卫行都锁住。
+        启动确认前（槽位还没读到）不拦，避免第一次打开什么都不能配；
+        读到部队清单后，没有的主城或亲卫槽位各自锁住。
         """
-        if t.group == "guard":
-            return False
-        if self.team_slots is None:
+        slots = self.team_slots if t.group == "main" else self.guard_team_slots
+        if slots is None:
             return True
-        return t.slot in self.team_slots
+        return t.slot in slots
 
     def sync_team_row(self, r):
         t = self.profile.teams[r]
@@ -1087,8 +1151,20 @@ class Window(QMainWindow):
         detail = refill_holder.findChild(QPushButton) if refill_holder else None
         if refill is not None:
             refill.blockSignals(True)
-            refill.setChecked(bool(t.refill_enabled))
-            refill.setEnabled(editable and t.role == "line")
+            refill_available = True
+            refill_roles = ("line", "pave")
+            # 亲卫没有“一键补兵/辎重补兵”，只读灰掉，避免让人以为勾上就能补。
+            if t.group == "guard":
+                refill.setChecked(False)
+                refill.setEnabled(False)
+                refill.setToolTip("亲卫不能用辎重/一键补兵，只能开启游戏里的“建筑内自动补兵”，"
+                                  "回主城或调动点后慢慢补；脚本不替你开关")
+            else:
+                refill.setChecked(bool(t.refill_enabled and refill_available))
+                refill.setEnabled(editable and refill_available and t.role in refill_roles)
+                refill.setToolTip("出征页一键补兵（快速征兵，不是游戏内回城自动补兵）：\n"
+                                  "拉线/铺路兵力低于出击下限时，出征页有“一键补兵”就点。\n"
+                                  "拉线补不动按“详情”处理；铺路补不动则停止本队铺路并留在调动点/原地（不回主城）。")
             refill.blockSignals(False)
         if detail is not None:
             detail.setVisible(t.role == "line")
@@ -1110,6 +1186,9 @@ class Window(QMainWindow):
                 auto.setCurrentIndex(1 if t.auto_refill else 2)
                 auto.setToolTip(f"游戏内当前{'已开' if t.auto_refill else '未开'}（读到真值，外部改动以游戏为准）")
             auto.setEnabled(editable)
+            if t.group == "guard":
+                auto.setToolTip((auto.toolTip() or "") +
+                                "；亲卫这一项是游戏里的“建筑内自动补兵”，脚本只读，不替你开关")
             auto.blockSignals(False)
         name = t.display if available else f"{t.display}（未拥有）"
         cell = self.team_table.item(r, 1)
@@ -1122,12 +1201,22 @@ class Window(QMainWindow):
                 cell.setForeground(QBrush(QColor("#9aa7b8" if (t.role == "hidden" or not available) else "#27374d")))
 
     def apply_team_presence(self, slots):
-        """把本次实际队伍应用到设置页：没有的槽位锁住，不让人配置/启用。"""
-        self.team_slots = set(slots or [])
+        """把本次实际队伍应用到设置页：没有的槽位锁住，不让人配置/启用。
+
+        slots 兼容旧的纯主城列表和新的 {"main": [...], "guard": [...]}。
+        """
+        if isinstance(slots, dict):
+            main = slots.get("main", slots.get("slots"))
+            guard = slots.get("guard")
+            self.team_slots = set(main or []) if main is not None else None
+            self.guard_team_slots = set(guard) if guard is not None else None
+        else:
+            self.team_slots = set(slots or [])
         for r, t in enumerate(self.profile.teams):
-            if t.group == "main":
+            if t.group in ("main", "guard"):
                 self.sync_team_row(r)
         self.refresh_live()
+        self.refresh_overview_log_tabs()
 
     def choose_pave_route(self, r):
         t = self.profile.teams[r]
@@ -1136,27 +1225,16 @@ class Window(QMainWindow):
             QMessageBox.information(self, "还没有可用的铺路路线",
                                     "先在“目标与铺路 → 铺路路线”里创建路线并编辑至少一个坐标，再回来选择。")
             return None
-        labels, entries = [], []
+        labels = []
         for name in names:
-            owner = next((other for other in self.profile.teams
-                          if other is not t and other.role == "pave" and other.route == name), None)
-            labels.append(f"{name}（已由 {owner.display} 使用）" if owner else name)
-            entries.append((name, owner))
-        current = labels.index(t.route) if t.route in names else 0
-        choice, ok = QInputDialog.getItem(self, "选择铺路路线", "本队执行哪条路线？", labels, current, False)
+            owners = [other.display for other in self.profile.teams
+                      if other is not t and other.role == "pave" and other.route == name]
+            labels.append(f"{name}（当前已有 {'、'.join(owners)} 共用）" if owners else name)
+        current = names.index(t.route) if t.route in names else 0
+        choice, ok = QInputDialog.getItem(self, "选择铺路路线", "本队执行哪条路线（支持多队共用同一路线前仆后继推进）？", labels, current, False)
         if not ok:
             return None
-        name, owner = entries[labels.index(choice)]
-        if owner is not None:
-            answer = QMessageBox.question(self, "路线已被占用",
-                                          f"{owner.display} 也在执行这条路线，改由本队执行吗？")
-            if answer != QMessageBox.StandardButton.Yes:
-                return None
-            for index, other in enumerate(self.profile.teams):
-                if other is owner:
-                    other.role, other.route, other.saved_role = "idle", "", ""
-                    self.sync_team_row(index)
-        return name
+        return names[labels.index(choice)]
 
     def team_role_clicked(self, r, role):
         t = self.profile.teams[r]
@@ -1170,12 +1248,14 @@ class Window(QMainWindow):
             t.route = name
             self.set_team_role(r, "pave")
             self.refresh_pave_table()
+            self.auto_save_changes("队伍铺路路线")
         else:
             self.set_team_role(r, role)
 
     def set_team_role(self, r, role):
         t = self.profile.teams[r]
-        if role != t.role:
+        changed = role != t.role
+        if changed:
             if role == "hidden":
                 t.saved_role = t.role if t.role != "hidden" else t.saved_role
             else:
@@ -1185,9 +1265,11 @@ class Window(QMainWindow):
                 t.route = ""
             self.saved_label.setText("队伍任务已修改 · 待保存")
         self.sync_team_row(r)
-        self.refresh_line_backup_rows()
+        self.refresh_line_backup_rows(preserve_draft=True)
         if role != "pave":
             self.refresh_pave_table()
+        if changed and role != "pave":
+            self.auto_save_changes("队伍任务")
 
     def set_visibility_enabled(self, enabled):
         for row in range(self.live.rowCount()):
@@ -1260,6 +1342,7 @@ class Window(QMainWindow):
             self.target_table.setColumnWidth(column,width)
         header.setSectionResizeMode(4,QHeaderView.ResizeMode.Stretch)
         self.track_widths("targets", self.target_table)
+        self.target_table.setMinimumHeight(220)
         self.target_address = self.shared_address_row(layout, self.target_table)
         layout.addWidget(self.target_table, 1)
         self.target_order_buttons = self.point_order_row(layout,self.target_table)
@@ -1276,12 +1359,16 @@ class Window(QMainWindow):
         f, inner = card("武勋备用征兵点", "所有刷武勋队共用这一个点，与拉线征兵点分开；留空表示不使用备用征兵。")
         self.backup_enabled = QCheckBox("启用备用征兵：兵力不足时调动过去征满 → 回主城")
         self.backup_enabled.setChecked(self.profile.backup_enabled)
+        self.backup_enabled.toggled.connect(lambda: self.auto_save_changes("武勋备用征兵开关"))
         inner.addWidget(self.backup_enabled)
         backup_row = QHBoxLayout()
         self.merit_backup_address = PasteLineEdit(self.point_address(self.profile.merit_backup))
         self.merit_backup_address.setPlaceholderText("粘贴备用征兵点游戏地址，例如 营帐(634,266)；留空表示不使用")
+        self.merit_backup_address.returnPressed.connect(self.apply_merit_backup_address)
+        self.merit_backup_address.editingFinished.connect(lambda e=self.merit_backup_address: self._on_address_edit_finished(e, "武勋备用征兵点"))
         backup_row.addWidget(self.merit_backup_address, 1)
         backup_row.addWidget(button("粘贴识别并添加", self.paste_recognize_merit_backup))
+        backup_row.addWidget(button("清除", self.clear_merit_backup))
         inner.addLayout(backup_row)
         self.collapsible(inner, "备用征兵怎么用",
                          "刷武勋队兵力低于出击下限时，调动到这个点征满再回主城继续刷；"
@@ -1303,6 +1390,7 @@ class Window(QMainWindow):
             self.line_table.setColumnWidth(column,width)
         header.setSectionResizeMode(4,QHeaderView.ResizeMode.Stretch)
         self.track_widths("lines", self.line_table)
+        self.line_table.setMinimumHeight(220)
         self.line_address = self.shared_address_row(layout, self.line_table)
         layout.addWidget(self.line_table, 1)
         self.line_order_buttons = self.point_order_row(layout,self.line_table)
@@ -1323,23 +1411,30 @@ class Window(QMainWindow):
         line_backup_layout.setContentsMargins(0, 0, 0, 0)
         line_backup_layout.setSpacing(6)
         inner.addWidget(self.line_backup_holder)
+        line_backup_tools = QHBoxLayout()
+        line_backup_tools.addWidget(button("一键填给全部拉线队", self.apply_line_backup_to_all))
+        line_backup_tools.addWidget(button("一键清空全部", self.clear_all_line_backups))
+        line_backup_tools.addStretch()
+        inner.addLayout(line_backup_tools)
         self.refresh_line_backup_rows()
         self.collapsible(inner, "拉线征兵点怎么用",
                          "拉线队回城补兵时调动到这里（通常是营帐），征到出击下限后继续拉；"
                          "补不动时的回退方式（回城去征兵点 / 停手）在“部队任务”该行的“详情”里选。")
         layout.addWidget(f)
+        layout.addStretch()
 
-    def refresh_line_backup_rows(self):
+    def refresh_line_backup_rows(self, *, preserve_draft: bool = False):
         """按当前的拉线队伍重建每队征兵点输入行；角色切换后调用。"""
         if not hasattr(self, "line_backup_holder"):
             return
+        draft = {k: ed.text() for k, ed in getattr(self, "line_backup_edits", {}).items()} if preserve_draft else {}
         layout = self.line_backup_holder.layout()
         while layout.count():
             entry = layout.takeAt(0)
             if entry.widget() is not None:
                 entry.widget().deleteLater()
         self.line_backup_edits = {}
-        line_teams = [t for t in self.profile.teams if t.group == "main" and t.role == "line"]
+        line_teams = [t for t in self.profile.teams if t.role == "line"]
         if not line_teams:
             tip = QLabel("在“部队任务”把队伍选为“拉线”后，这里会为每支队显示一个征兵点输入框。")
             tip.setObjectName("muted")
@@ -1354,17 +1449,21 @@ class Window(QMainWindow):
             label = QLabel(team.display)
             label.setMinimumWidth(90)
             row.addWidget(label)
-            editor = PasteLineEdit(self.point_address(self.profile.line_backups.get(team.key)))
+            init_text = draft[team.key] if team.key in draft else self.point_address(self.profile.line_backups.get(team.key))
+            editor = PasteLineEdit(init_text)
             editor.setPlaceholderText("粘贴该队拉线征兵点地址：营帐(120,210)；留空表示不使用")
+            editor.returnPressed.connect(lambda e=editor: self.apply_line_backup_address(e))
+            editor.editingFinished.connect(lambda e=editor: self._on_address_edit_finished(e, "拉线征兵点"))
             row.addWidget(editor, 1)
             row.addWidget(button("粘贴识别并添加", lambda _=False, e=editor: self.paste_recognize_line_backup(e)))
+            row.addWidget(button("清除", lambda _=False, e=editor: self.clear_line_backup(e)))
             layout.addWidget(row_widget)
             self.line_backup_edits[team.key] = editor
 
     def apply_merit_backup_address(self, text=None):
         source = (self.merit_backup_address.text() if text is None else text).strip()
         if not source:
-            self.saved_label.setText("武勋备用征兵点已修改 · 待保存")
+            self.auto_save_changes("武勋备用征兵点")
             return False
         try:
             address = single_address(source)
@@ -1372,7 +1471,16 @@ class Window(QMainWindow):
             self.status.setText(str(exc))
             return False
         self.merit_backup_address.setText(SharedAddress(address.name or f"备用征兵点 ({address.x},{address.y})", address.x, address.y).text())
-        self.saved_label.setText("武勋备用征兵点已修改 · 待保存")
+        self.merit_backup_address.setModified(False)
+        self.auto_save_changes("武勋备用征兵点")
+        return True
+
+    def clear_merit_backup(self):
+        if not self.can_apply_addresses(live_allowed=True):
+            return False
+        self.merit_backup_address.clear()
+        self.merit_backup_address.setModified(False)
+        self.auto_save_changes("已清除武勋备用征兵点")
         return True
 
     def paste_recognize_merit_backup(self):
@@ -1392,7 +1500,7 @@ class Window(QMainWindow):
     def apply_line_backup_address(self, editor, text=None):
         source = (editor.text() if text is None else text).strip()
         if not source:
-            self.saved_label.setText("拉线征兵点已修改 · 待保存")
+            self.auto_save_changes("拉线征兵点")
             return False
         try:
             address = single_address(source)
@@ -1400,7 +1508,65 @@ class Window(QMainWindow):
             self.status.setText(str(exc))
             return False
         editor.setText(SharedAddress(address.name or f"拉线征兵点 ({address.x},{address.y})", address.x, address.y).text())
-        self.saved_label.setText("拉线征兵点已修改 · 待保存")
+        editor.setModified(False)
+        self.auto_save_changes("拉线征兵点")
+        return True
+
+    def clear_line_backup(self, editor):
+        if not self.can_apply_addresses(live_allowed=True):
+            return False
+        editor.clear()
+        editor.setModified(False)
+        self.auto_save_changes("已清除该队拉线征兵点")
+        return True
+
+    def apply_line_backup_to_all(self):
+        """一键把剪贴板地址（或首个非空拉线征兵点）填给全部拉线队。"""
+        if not self.can_apply_addresses(live_allowed=True):
+            return False
+        edits = list(getattr(self, "line_backup_edits", {}).values())
+        if not edits:
+            self.status.setText("当前没有设置为「拉线」的队伍")
+            return False
+        chosen = ""
+        clip = (clipboard_text() or "").strip()
+        if clip:
+            try:
+                addr = single_address(clip)
+                chosen = SharedAddress(addr.name or f"拉线征兵点 ({addr.x},{addr.y})", addr.x, addr.y).text()
+            except ValueError:
+                chosen = ""
+        if not chosen:
+            for ed in edits:
+                raw = ed.text().strip()
+                if raw:
+                    try:
+                        addr = single_address(raw)
+                        chosen = SharedAddress(addr.name or f"拉线征兵点 ({addr.x},{addr.y})", addr.x, addr.y).text()
+                        break
+                    except ValueError:
+                        continue
+        if not chosen:
+            self.status.setText("请先复制一个拉线征兵点地址，或在任一队伍框内填入有效地址")
+            return False
+        for ed in edits:
+            ed.setText(chosen)
+            ed.setModified(False)
+        self.auto_save_changes("全部拉线征兵点已同步")
+        return True
+
+    def clear_all_line_backups(self):
+        """一键清空当前显示的全部拉线征兵点输入框。"""
+        if not self.can_apply_addresses(live_allowed=True):
+            return False
+        edits = list(getattr(self, "line_backup_edits", {}).values())
+        if not edits:
+            self.status.setText("当前没有设置为「拉线」的队伍")
+            return False
+        for ed in edits:
+            ed.clear()
+            ed.setModified(False)
+        self.auto_save_changes("已清空全部拉线征兵点")
         return True
 
     def paste_recognize_line_backup(self, editor):
@@ -1434,7 +1600,7 @@ class Window(QMainWindow):
             layout = self.page("铺路路线", "按坐标顺序逐段攻占；到点停留后继续下一段。目标不相邻时游戏会自动铺路，脚本只负责核对与提交。")
         elif section:
             self.page_section(layout, "铺路路线", "先在这里建好路线，再到“部队任务”把路线分配给一支主城队伍。")
-        f, inner = card("铺路路线", "这里建路线、编辑坐标；由哪支队执行，在“部队任务”里选")
+        f, inner = card("铺路路线", "这里建路线、编辑坐标；在“部队任务”可把同一条路线分配给一支或多支队伍前仆后继执行")
         self.pave_table = table(["路线名称", "执行队伍", "路线（按顺序）", "段数", "编辑"])
         self.pave_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         header = self.pave_table.horizontalHeader()
@@ -1453,10 +1619,18 @@ class Window(QMainWindow):
         row.addStretch()
         inner.addLayout(row)
         self.collapsible(inner, "路线规则与恢复",
-                         "点“编辑路线”可直接粘贴游戏地址或坐标，再上移/下移调整顺序。"
-                         "已完成段数会保存；队伍停在任意位置都会恢复当前段继续铺。"
-                         "到点判定只看角标状态（停留），途中遇敌或战斗会暂停推进、等现场恢复。")
+                         "点“编辑路线”可设置可选调动点（营帐/城池）并粘贴游戏地址或坐标。"
+                         "支持多支队伍共用同一条铺路路线前仆后继推进，任一队打下或确认无攻占指令即推进到下一段；"
+                         "单队重伤或无法补兵时仅停止该队，其余同路线队伍继续往前铺。"
+                         "配置调动点后，队伍在主城会先调动过去再出发铺路；修改调动点不会重置已完成进度。")
         layout.addWidget(f)
+        layout.addStretch()
+
+    @staticmethod
+    def _pave_route_text(points, rally_point=None):
+        prefix = f"[调动 {point_label(rally_point)}] " if rally_point is not None else ""
+        body = pave_summary(points) if points else "（尚未添加坐标）"
+        return prefix + body
 
     def add_pave_route(self):
         names = {self.pave_table.item(r, 0).text() for r in range(self.pave_table.rowCount())
@@ -1473,14 +1647,15 @@ class Window(QMainWindow):
         r = t.rowCount()
         t.insertRow(r)
         t.setRowHeight(r, 44)
-        owner = next((team for team in self.profile.teams if team.role == "pave" and team.route == route.name), None)
+        owners = [team.display for team in self.profile.teams if team.role == "pave" and team.route == route.name]
         item(t, r, 0, route.name)
-        item(t, r, 1, owner.display if owner else "未分配", False)
-        item(t, r, 2, pave_summary(route.points) if route.points else "（尚未添加坐标）", False)
+        item(t, r, 1, "、".join(owners) if owners else "未分配", False)
+        item(t, r, 2, self._pave_route_text(route.points, route.rally_point), False)
         item(t, r, 3, str(len(route.points)), False)
         editor = QPushButton("编辑路线 ✎")
         editor._points = [list(p) for p in route.points]
-        editor.setToolTip("粘贴游戏地址、调整顺序、删除坐标点")
+        editor._options = {"rally_point": copy.deepcopy(route.rally_point)}
+        editor.setToolTip("设置调动点、粘贴游戏地址、调整顺序、删除坐标点")
         editor.clicked.connect(lambda _, b=editor: self.edit_pave_route(b))
         t.setCellWidget(r, 4, editor)
 
@@ -1522,11 +1697,11 @@ class Window(QMainWindow):
         b._options = dialog.options()
         for r in range(self.pave_table.rowCount()):
             if self.pave_table.cellWidget(r, 4) is b:
-                item(self.pave_table, r, 2, pave_summary(points), False)
+                item(self.pave_table, r, 2, self._pave_route_text(points, b._options.get("rally_point")), False)
                 item(self.pave_table, r, 3, str(len(points)), False)
                 break
         self.sync_routes_from_table()
-        self.saved_label.setText("铺路路线已修改 · 待保存")
+        self.auto_save_changes("铺路路线")
 
     def remove_pave_row(self):
         t = self.pave_table
@@ -1536,6 +1711,7 @@ class Window(QMainWindow):
             t.removeRow(r)
         self.sync_routes_from_table()
         self.refresh_pave_table()
+        self.auto_save_changes("已删除铺路路线")
 
     def read_pave_route(self, r):
         t = self.pave_table
@@ -1640,23 +1816,24 @@ class Window(QMainWindow):
         return area, layout
 
     def make_targets_pave(self):
-        layout = self.page("目标与铺路", "武勋目标与拉线目标支持运行中热更新；铺路路线按顺序逐段推进，到点停留后再派下一段。", scroll=False)
+        layout = self.page("目标与铺路", "武勋目标与拉线目标支持运行中热更新；铺路路线支持多队共用前仆后继推进。", scroll=False)
         tabs = QTabWidget()
         self.target_tabs = tabs
-        page, inner = self.tab_layout()
+        page, inner = self.tab_layout(scroll=True)
         self.merit_target_tab = page
         self.make_targets(inner, section=False)
         tabs.addTab(page, "武勋目标")
-        page, inner = self.tab_layout()
+        page, inner = self.tab_layout(scroll=True)
         self.line_target_tab = page
         self.make_line_targets(inner, section=False)
         tabs.addTab(page, "拉线目标")
-        page, inner = self.tab_layout()
+        page, inner = self.tab_layout(scroll=True)
         self.pave_tab = page
         self.make_pave(inner, section=False)
         tabs.addTab(page, "铺路路线")
         self.targets_page_index = 2
         layout.addWidget(tabs, 1)
+
 
     def make_supply_daily(self):
         layout = self.page("屯田和日常", "低粮自动屯田和每日固定任务；备用征兵点在「目标与铺路」按模块设置。所有操作先核对现场，不替游戏改设置。", scroll=False)
@@ -1773,6 +1950,14 @@ class Window(QMainWindow):
                      "“重新核对主城命令”只用于清理异常退出后残留的在途记录；暂停和停止不撤军。")
 
     def fill_tables(self):
+        prev_suppress = getattr(self, "_suppress_auto_save", False)
+        self._suppress_auto_save = True
+        try:
+            self._fill_tables_body()
+        finally:
+            self._suppress_auto_save = prev_suppress
+
+    def _fill_tables_body(self):
         self.team_table.setRowCount(0)
         self.live.setRowCount(0)
         self.observations.clear()
@@ -1785,9 +1970,6 @@ class Window(QMainWindow):
         self.team_table.setRowCount(len(self.profile.teams))
         self.live.setRowCount(len(self.profile.teams))
         for r,t in enumerate(self.profile.teams):
-            if t.group == "guard":
-                # 三个自动任务只用主城队伍；亲卫不参与，设置页也不再占一行。
-                self.team_table.setRowHidden(r, True)
             visible = QCheckBox()
             visible.setToolTip("取消勾选 = 这支队伍不参与任何任务，也不会被读取")
             visible.toggled.connect(lambda checked, row=r: self.visible_toggled(row, checked))
@@ -1808,9 +1990,10 @@ class Window(QMainWindow):
             refill_row = QHBoxLayout(refill_holder)
             refill_row.setContentsMargins(4, 0, 4, 0)
             refill_row.setSpacing(4)
-            refill = QCheckBox("补兵")
-            refill.setToolTip("拉线：兵力低于出击线时，出征页有“一键补兵”就点；"
-                              "补不动时按“详情”里选的方式处理")
+            refill = QCheckBox("一键补兵")
+            refill.setToolTip("出征页一键补兵（快速征兵，不是游戏内回城自动补兵）：\n"
+                              "拉线/铺路兵力低于出击下限时，出征页有“一键补兵”就点。\n"
+                              "拉线补不动按“详情”处理；铺路补不动则停止本队铺路并留在调动点/原地（不回主城）。")
             refill.setChecked(bool(t.refill_enabled))
             refill.toggled.connect(lambda checked, row=r: self.team_refill_toggled(row, checked))
             refill_row.addWidget(refill)
@@ -1825,7 +2008,8 @@ class Window(QMainWindow):
             auto.addItem("未知", None)
             auto.addItem("开", True)
             auto.addItem("关", False)
-            auto.setToolTip("游戏内“回城自动补兵”：显示游戏真值；改动标为待写入，下次访问该队详情页才写回。")
+            auto.setToolTip("游戏内“回城自动补兵”（队伍从城外回主城瞬间自动补兵，与“一键补兵”不同）：\n"
+                            "显示游戏真值；改动标为待写入，下次访问该队详情页才写回。")
             auto.currentIndexChanged.connect(lambda _, row=r: self.team_auto_refill_changed(row))
             self.team_table.setCellWidget(r,8,auto)
             self.sync_team_row(r)
@@ -1900,9 +2084,6 @@ class Window(QMainWindow):
             p.priority = r+1
             p.expected_name = t.item(r,5).text().strip()
         return p
-
-    def move_targets(self, direction):
-        self.move_points(self.target_table,direction)
 
     def point_order_row(self, layout, target):
         row = QHBoxLayout()
@@ -2163,7 +2344,11 @@ class Window(QMainWindow):
             t.auto_refill = current.auto_refill
             refill_holder = self.team_table.cellWidget(r, 7)
             refill_widget = refill_holder.findChild(QCheckBox) if refill_holder else None
-            t.refill_enabled = bool(refill_widget.isChecked()) if refill_widget is not None else current.refill_enabled
+            can_collect_refill = True
+            if refill_widget is not None and can_collect_refill:
+                t.refill_enabled = refill_widget.isChecked()
+            else:
+                t.refill_enabled = current.refill_enabled
             auto_widget = self.team_table.cellWidget(r, 8)
             t.auto_refill_pending = auto_widget.currentData() if isinstance(auto_widget, QComboBox) else None
         p.targets, p.line_targets = [], []
@@ -2221,24 +2406,31 @@ class Window(QMainWindow):
 
     def sync_targets_from_profile(self, profile: Profile, *, source: str = "ui", live_applied: bool = False):
         """将已落盘的目标与征兵点同步回 UI 控件与总览摘要，防止停机保存时覆盖外部热更新。"""
-        merged, _changed = merge_live_target_fields(self.profile, profile, active=False)
-        self.profile = merged
-        for table_, points in ((self.target_table, self.profile.targets), (self.line_table, self.profile.line_targets)):
-            table_.setRowCount(0)
-            for point in sorted(points, key=lambda item_: item_.priority):
-                self.insert_point(table_, point)
-        self.target_address.clear()
-        self.line_address.clear()
-        self.backup_enabled.setChecked(self.profile.backup_enabled)
-        self.merit_backup_address.setText(self.point_address(self.profile.merit_backup))
-        for key, editor in getattr(self, "line_backup_edits", {}).items():
-            editor.setText(self.point_address(self.profile.line_backups.get(key)))
-        self.refresh_targets_banner()
-        source_label = {"ui": "界面", "agent": "Agent", "api": "接口"}.get(source, source)
-        if live_applied:
-            self.saved_label.setText(f"目标已热更新（{source_label}）· {datetime.now():%H:%M:%S}")
-        else:
-            self.saved_label.setText(f"已保存（{source_label}）· {datetime.now():%H:%M:%S}")
+        prev_suppress = getattr(self, "_suppress_auto_save", False)
+        self._suppress_auto_save = True
+        try:
+            merged, _changed = merge_live_target_fields(self.profile, profile, active=False)
+            self.profile = merged
+            for table_, points in ((self.target_table, self.profile.targets), (self.line_table, self.profile.line_targets)):
+                table_.setRowCount(0)
+                for point in sorted(points, key=lambda item_: item_.priority):
+                    self.insert_point(table_, point)
+            self.target_address.clear()
+            self.line_address.clear()
+            self.backup_enabled.setChecked(self.profile.backup_enabled)
+            self.merit_backup_address.setText(self.point_address(self.profile.merit_backup))
+            self.merit_backup_address.setModified(False)
+            for key, editor in getattr(self, "line_backup_edits", {}).items():
+                editor.setText(self.point_address(self.profile.line_backups.get(key)))
+                editor.setModified(False)
+            self.refresh_targets_banner()
+            source_label = {"ui": "界面", "agent": "Agent", "api": "接口"}.get(source, source)
+            if live_applied:
+                self.saved_label.setText(f"目标已热更新（{source_label}）· {datetime.now():%H:%M:%S}")
+            else:
+                self.saved_label.setText(f"已保存（{source_label}）· {datetime.now():%H:%M:%S}")
+        finally:
+            self._suppress_auto_save = prev_suppress
 
     def open_quick_target_dialog(self):
         if self.worker and self.worker.isRunning() and not self.is_live_run():
@@ -2295,7 +2487,7 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "目标未切换", str(exc))
             return False
 
-    def apply_live_targets_from_ui(self) -> bool:
+    def apply_live_targets_from_ui(self, *, silent: bool = False) -> bool:
         try:
             candidate = self.collect_live_targets()
             hub = getattr(self.manager, "hub", None) if self.manager else None
@@ -2316,13 +2508,50 @@ class Window(QMainWindow):
             self.status.setText("目标已热应用到运行中任务 · " + brief)
             return True
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "目标热应用失败", str(exc))
+            if silent:
+                self.saved_label.setText(f"暂未自动应用：{exc}")
+            else:
+                QMessageBox.warning(self, "目标热应用失败", str(exc))
             return False
 
-    def save(self):
+    def _on_address_edit_finished(self, editor, label: str):
+        if getattr(self, "_suppress_auto_save", False) or not editor.isModified():
+            return
+        editor.setModified(False)
+        raw = editor.text().strip()
+        if raw:
+            try:
+                address = single_address(raw)
+            except ValueError as exc:
+                self.status.setText(str(exc))
+                self.saved_label.setText(f"{label}未保存：{exc}")
+                return
+            editor.setText(SharedAddress(address.name or f"{label} ({address.x},{address.y})", address.x, address.y).text())
+            editor.setModified(False)
+        self.auto_save_changes(label)
+
+    def auto_save_changes(self, reason: str = "") -> bool:
+        """填完即自动保存：停机静默落盘，运行中自动热应用；遇未完成草稿不弹报错框。"""
+        if getattr(self, "_suppress_auto_save", False):
+            return False
         if self.worker and self.worker.isRunning():
             if self.is_live_run():
-                return self.apply_live_targets_from_ui()
+                ok = self.apply_live_targets_from_ui(silent=True)
+                if ok and reason:
+                    self.saved_label.setText(f"{reason} · 已自动热应用 ({datetime.now():%H:%M:%S})")
+                return ok
+            if reason:
+                self.saved_label.setText(f"{reason} · 待停止后保存")
+            return False
+        ok = self.save(silent=True)
+        if ok and reason:
+            self.saved_label.setText(f"{reason} · 已自动保存 ({datetime.now():%H:%M:%S})")
+        return ok
+
+    def save(self, *, silent: bool = False):
+        if self.worker and self.worker.isRunning():
+            if self.is_live_run():
+                return self.apply_live_targets_from_ui(silent=silent)
             self.status.setText("请停止当前账号的任务后保存并应用设置")
             return False
         try:
@@ -2336,17 +2565,23 @@ class Window(QMainWindow):
                 atomic_json(self.config_path,p.to_dict())
             self.profile = p
             self.refresh_targets_banner()
+            self.refresh_overview_log_tabs()
             self.saved_label.setText(f"已保存 · {datetime.now():%H:%M:%S}")
             if self.manager:
                 self.manager.update_account(self)
             return True
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self,"设置未保存",str(exc))
+            if silent:
+                first_line = str(exc).splitlines()[0] if str(exc) else "配置校验未通过"
+                self.saved_label.setText(f"暂未自动保存：{first_line}")
+            else:
+                QMessageBox.warning(self,"设置未保存",str(exc))
             return False
 
     def _launch_worker(self, p: Profile, command: str, *, dry_run: bool, max_orders: int = 0, duration: int = 0) -> Path:
         folder = self.session_root / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.clear_logs()
+        self.refresh_overview_log_tabs()
         self.status.setText("正在启动本次任务")
         if max_orders or duration:
             self.worker = Worker(p, folder, command, dry_run, max_orders, duration)
@@ -2566,20 +2801,46 @@ class Window(QMainWindow):
             if self.manager:
                 self.manager.update_account(self)
         elif kind == "observation":
-            self.observations[value["key"]] = value
-            self.team_activity.pop(value["key"], None)
-            self.decisions.pop(value["key"], None)
+            key = value["key"]
+            prev = self.observations.get(key)
+            merged = dict(value)
+            if prev:
+                if not merged.get("identity") and prev.get("identity"):
+                    merged["identity"] = prev["identity"]
+                # 轻量角标刷新只更新最新状态角标，不把本轮最近读到的兵力/体力/补给抹回“待识别 / —”。
+                if merged.get("strength") is None and prev.get("strength") is not None:
+                    merged["strength"] = prev.get("strength")
+                    merged["maximum"] = prev.get("maximum")
+                    if prev.get("vitals_at") or prev.get("observed_at"):
+                        merged["vitals_at"] = prev.get("vitals_at") or prev.get("observed_at")
+                if merged.get("stamina") is None and prev.get("stamina") is not None:
+                    merged["stamina"] = prev.get("stamina")
+                    if not merged.get("vitals_at") and (prev.get("vitals_at") or prev.get("observed_at")):
+                        merged["vitals_at"] = prev.get("vitals_at") or prev.get("observed_at")
+                if merged.get("supply") is None and prev.get("supply") is not None:
+                    merged["supply"] = prev.get("supply")
+                    if not merged.get("vitals_at") and (prev.get("vitals_at") or prev.get("observed_at")):
+                        merged["vitals_at"] = prev.get("vitals_at") or prev.get("observed_at")
+                if merged.get("reserve") is None and prev.get("reserve") is not None:
+                    merged["pool"] = prev.get("pool", merged.get("pool", "未知"))
+                    merged["reserve"] = prev.get("reserve")
+                    merged["capacity"] = prev.get("capacity")
+            if value.get("strength") is not None or value.get("stamina") is not None or value.get("supply") is not None:
+                merged["vitals_at"] = value.get("observed_at") or time.time()
+            self.observations[key] = merged
+            self.team_activity.pop(key, None)
+            self.decisions.pop(key, None)
             self.refresh_live()
             self.last_scan.setText(f"最新读数 · {datetime.now():%H:%M:%S}")
         elif kind == "team_presence":
             # 本次实际有几队：没有的槽位在设置和总览里锁住，不能配置/启用。
-            self.apply_team_presence(value.get("slots") or [])
+            self.apply_team_presence(value)
         elif kind == "decision":
             self.decisions[value["team"]] = value["reason"]
             self.refresh_live()
             team_name = next((p.display for p in self.profile.teams if p.key == value['team']),value['team'])
             self.append_log({"time":datetime.now().strftime("%H:%M:%S"),"level":"INFO",
-                             "message":f"{team_name} · {value['reason']}"})
+                             "team":value["team"], "message":f"{team_name} · {value['reason']}"})
         elif kind == "dispatch":
             self.metrics["本次出征"].setText(str(int(self.metrics["本次出征"].text())+1))
             if value.get("kind") == "pave":
@@ -2592,7 +2853,8 @@ class Window(QMainWindow):
                                                  "target":value.get("target")}
             self.refresh_live()
             team_name = next((p.display for p in self.profile.teams if p.key == value['team']),value['team'])
-            self.append_log({"time":datetime.now().strftime("%H:%M:%S"),"level":"INFO", "message":f"{team_name} · {value.get('action','出征')} → {value['target']} 已确认"})
+            self.append_log({"time":datetime.now().strftime("%H:%M:%S"),"level":"INFO",
+                             "team":value["team"], "message":f"{team_name} · {value.get('action','出征')} → {value['target']} 已确认"})
         elif kind == "merit":
             # 只作展示：当前武勋 + 本次任务累计。读数单位是“万”时标“约”。
             unit = int(value.get("unit", 1)) or 1
@@ -2631,6 +2893,7 @@ class Window(QMainWindow):
             # 逐队逐点进度显示在运行总览对应队伍行内；这里没有跨队汇总指标。
             self.status.setText(f"铺路 · {value.get('route','')} · 已完成 {done}/{total} 段")
             self.append_log({"time":datetime.now().strftime("%H:%M:%S"),"level":"INFO",
+                             "team":team,
                              "message":f"铺路路线 {value.get('route','')}：{done}/{total} 段，"
                                        f"状态 {value.get('status','')}"})
             self.refresh_live()
@@ -2662,14 +2925,9 @@ class Window(QMainWindow):
                 check.blockSignals(False)
             if hidden:
                 continue
-            if t.group == "guard":
-                # 三个自动任务只使用主城队伍；亲卫不参与，也不再占运行总览的行。
-                self.live.setRowHidden(r, True)
-                continue
-            if (t.group == "main" and self.team_slots is not None
-                    and t.slot not in self.team_slots):
+            if not self.team_available(t):
                 values = [t.display, "未拥有", "—", "—", "—",
-                          "本赛季尚未获得该队；不读取、不派兵，获得后下一轮自动纳入"]
+                          "本次部队列表没有该队；不读取、不派兵"]
                 for c, val in enumerate(values):
                     item(self.live, r, c + 1, val, False)
                     self.live.item(r, c + 1).setToolTip(str(val))
@@ -2693,22 +2951,29 @@ class Window(QMainWindow):
                 done, total = prog.get("done", 0), prog.get("total", 0)
                 if prog.get("status") == "done" or (total and done >= total):
                     reason = f"铺路完成 {done}/{total}"
+                elif prog.get("status") == "stopped":
+                    detail_reason = self.decisions.get(t.key, "")
+                    reason = f"铺路已停止 {done}/{total}" + (f" · {detail_reason}" if detail_reason else "")
                 else:
                     nxt = prog.get("next")
                     where = f" · 下一点 ({nxt[0]},{nxt[1]})" if nxt else ""
                     reason = f"铺路 {done}/{total}{where}"
             labels = {**STATES,"confirming":"核对出发","confirmed":"已确认出发","return_confirming":"核对回城","return_confirmed":"回城已受理","fighting":"战斗中","retrying":"未确认 · 自动重试"}
-            shown = display_label(obs.get("marker_label"), state, labels)
+            # 有进行中的新活动（如刚派出行军、核对出发/回城）时，优先显示最新活动状态，
+            # 不能被出征前残留的旧角标文字（例如“空闲”）盖住。
+            shown = (labels.get(state, STATES.get(state, "待识别"))
+                     if activity else display_label(obs.get("marker_label"), state, labels))
             values = [f"{t.display} · {obs['identity']}" if obs.get("identity") else t.display, shown, f"{obs['strength']}/{obs['maximum']}" if obs.get("strength") is not None else "待识别", f"{obs.get('stamina') if obs.get('stamina') is not None else '—'} / {obs.get('supply') if obs.get('supply') is not None else '—'}", f"{obs.get('pool','未知')} {obs['reserve']}/{obs['capacity']}" if obs.get("reserve") is not None else obs.get("pool","未知"), reason]
             for c,val in enumerate(values):
                 item(self.live,r,c+1,val,False)
                 self.live.item(r,c+1).setToolTip(str(val))
             color = "#b87422" if state in ("unknown","wounded","retrying") else "#2f6bbb" if state in ("marching","returning","confirming","return_confirming") else "#248565"
             self.live.item(r,2).setForeground(QBrush(QColor(color)))
-            if obs.get("observed_at"):
-                age = max(0,round(time.time()-obs["observed_at"]))
+            vitals_at = obs.get("vitals_at") or obs.get("observed_at")
+            if vitals_at:
+                age = max(0,round(time.time()-vitals_at))
                 for c in (3,4,5):
-                    self.live.item(r,c).setToolTip(f"{values[c-1]}\n数值读取于 {datetime.fromtimestamp(obs['observed_at']):%H:%M:%S}，约 {age} 秒前")
+                    self.live.item(r,c).setToolTip(f"{values[c-1]}\n数值读取于 {datetime.fromtimestamp(vitals_at):%H:%M:%S}，约 {age} 秒前")
 
     def refresh_resource_age(self):
         if self.resource_refresh_pending:
@@ -2740,22 +3005,139 @@ class Window(QMainWindow):
             else:
                 bar.setValue(previous)
 
+    _ROLE_SHORT = {"merit": "武勋", "line": "拉线", "pave": "铺路", "bandits": "讨贼"}
+
+    def _working_overview_teams(self):
+        return [t for t in self.profile.teams
+                if t.group in ("main", "guard") and t.role not in ("idle", "hidden")
+                and self.team_available(t)]
+
+    def refresh_overview_log_tabs(self):
+        """按当前工作队伍同步运行总览分队日志标签；无工作队伍时保持「全部 / 系统」。"""
+        if not hasattr(self, "overview_log_tabs"):
+            return
+        working = self._working_overview_teams()
+        if working:
+            specs = [
+                (t.key,
+                 f"{'亲' if t.group == 'guard' else '主'}{t.slot}队·{self._ROLE_SHORT.get(t.role, t.role)}",
+                 f"{t.display} · {self._ROLE_SHORT.get(t.role, t.role)}")
+                for t in working
+            ]
+            specs.append(("system", "系统", "主城校验、隐藏显示、网络与全局状态"))
+            specs.append(("all", "全部", "本次任务全部实时日志"))
+        else:
+            specs = [
+                ("all", "全部", "本次任务全部实时日志"),
+                ("system", "系统", "主城校验、隐藏显示、网络与全局状态"),
+            ]
+        if specs == self._overview_log_tab_specs:
+            return
+        prev_key = self._current_overview_log_key()
+        self._overview_log_tab_specs = specs
+        bar = self.overview_log_tabs
+        bar.blockSignals(True)
+        while bar.count():
+            bar.removeTab(0)
+        for idx, (key, title, tip) in enumerate(specs):
+            bar.addTab(title)
+            bar.setTabData(idx, key)
+            bar.setTabToolTip(idx, tip)
+        keys = [k for k, _title, _tip in specs]
+        if self._overview_log_user_picked and self._overview_log_selected in keys:
+            target_key = self._overview_log_selected
+        elif working and not self._overview_log_user_picked:
+            target_key = specs[0][0]
+        elif prev_key in keys:
+            target_key = prev_key
+        else:
+            target_key = specs[0][0]
+        self._overview_log_selected = target_key
+        bar.setCurrentIndex(keys.index(target_key))
+        bar.blockSignals(False)
+        self.refresh_recent_events()
+
+    def _current_overview_log_key(self) -> str:
+        if not hasattr(self, "overview_log_tabs") or self.overview_log_tabs.count() == 0:
+            return "all"
+        idx = self.overview_log_tabs.currentIndex()
+        data = self.overview_log_tabs.tabData(idx) if idx >= 0 else None
+        return data or "all"
+
+    def _on_overview_log_tab_changed(self, index: int):
+        if index < 0 or not hasattr(self, "overview_log_tabs"):
+            return
+        self._overview_log_selected = self.overview_log_tabs.tabData(index) or "all"
+        self._overview_log_user_picked = True
+        self.refresh_recent_events()
+
+    def _on_live_row_clicked(self, row: int, _col: int):
+        if not (0 <= row < len(self.profile.teams)) or not hasattr(self, "overview_log_tabs"):
+            return
+        team_key = self.profile.teams[row].key
+        for idx in range(self.overview_log_tabs.count()):
+            if self.overview_log_tabs.tabData(idx) == team_key:
+                self.overview_log_tabs.setCurrentIndex(idx)
+                break
+
+    def _resolve_log_team(self, value: dict) -> str:
+        explicit = value.get("team")
+        valid_keys = {t.key for t in self.profile.teams}
+        if explicit in valid_keys:
+            return explicit
+        msg = str(value.get("message") or "")
+        if not msg:
+            return "system"
+        matched = [t.key for t in self.profile.teams if t.display and t.display in msg]
+        if len(matched) == 1:
+            return matched[0]
+        if len(matched) == 0:
+            route_hits = [r.team for r in self.profile.pave_routes
+                          if r.name and r.team in valid_keys and f"铺路路线 {r.name}" in msg]
+            if len(set(route_hits)) == 1:
+                return route_hits[0]
+        return "system"
+
+    @staticmethod
+    def _make_recent_item(entry: dict) -> QListWidgetItem:
+        i = QListWidgetItem(f"{entry['time']}  {entry['level']}  {entry['message']}")
+        i.setToolTip(entry["message"])
+        if entry["level"] in ("WARN", "ERROR"):
+            i.setForeground(QBrush(QColor("#be4d4d" if entry["level"] == "ERROR" else "#a86a27")))
+        return i
+
+    def refresh_recent_events(self):
+        if not hasattr(self, "recent_events"):
+            return
+        key = self._current_overview_log_key()
+        records = self.event_history if key == "all" else self.team_event_histories.get(key, [])
+        self.recent_events.clear()
+        for entry in records:
+            self.recent_events.addItem(self._make_recent_item(entry))
+        if hasattr(self, "overview_follow") and self.overview_follow.isChecked():
+            self.recent_events.scrollToBottom()
+
     def add_recent_event(self, value):
-        entry = dict(value)
+        team_key = self._resolve_log_team(value)
+        entry = {**value, "team": team_key}
         self.event_history.append(entry)
         self.event_history = self.event_history[-300:]
-        i = QListWidgetItem(f"{entry['time']}  {entry['level']}  {entry['message']}")
-        i.setToolTip(entry['message'])
-        if entry['level'] in ('WARN', 'ERROR'):
-            i.setForeground(QBrush(QColor('#be4d4d' if entry['level']=='ERROR' else '#a86a27')))
-        self.recent_events.addItem(i)
-        while self.recent_events.count() > 300:
-            self.recent_events.takeItem(0)
-        if self.overview_follow.isChecked():
-            self.recent_events.scrollToBottom()
+        bucket = self.team_event_histories.setdefault(team_key, [])
+        bucket.append(entry)
+        if len(bucket) > 150:
+            del bucket[:-150]
+        cur_key = self._current_overview_log_key()
+        if cur_key == "all" or cur_key == team_key:
+            self.recent_events.addItem(self._make_recent_item(entry))
+            limit = 300 if cur_key == "all" else 150
+            while self.recent_events.count() > limit:
+                self.recent_events.takeItem(0)
+            if self.overview_follow.isChecked():
+                self.recent_events.scrollToBottom()
 
     def clear_logs(self):
         self.event_history.clear()
+        self.team_event_histories.clear()
         self.recent_events.clear()
         self.log_records.clear()
         self.log_lines.clear()

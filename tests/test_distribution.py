@@ -129,7 +129,7 @@ def test_cli_diagnostics_defaults_to_safe_and_include_private_opt_in(tmp_path):
         assert "images/error.png" in archive.namelist()
 
 
-def test_only_paving_also_requires_account_and_rejects_guard():
+def test_only_paving_also_requires_account_and_allows_guard():
     from sanmou_assistant.models import Profile, PaveRoute
     profile = Profile(pave_routes=[PaveRoute(name="route", points=[[1, 2]])])
     profile.teams[1].role, profile.teams[1].route = "pave", "route"
@@ -138,7 +138,7 @@ def test_only_paving_also_requires_account_and_rejects_guard():
     profile.teams[5].role, profile.teams[5].route = "pave", "route"
     profile.teams[1].role, profile.teams[1].route = "idle", ""
     profile.normalize()
-    assert any("亲卫" in value for value in profile.validate())
+    assert not any("亲卫" in value for value in profile.validate())
 
 
 def test_land_menu_march_text_is_not_a_moving_team(tmp_path):
@@ -153,35 +153,3 @@ def test_land_menu_march_text_is_not_a_moving_team(tmp_path):
     game = Game(None, vision, Profile(), journal, tmp_path, lambda *args: None)
     assert game.read_outside_state(np.zeros((1080, 1920, 3), np.uint8), TeamPolicy(slot=5), None) == "unknown"
     journal.close()
-
-
-@pytest.mark.skip(reason="0.7.5 起过渡帧由 frame_clear/capture_clear 统一重截，旧的多帧序列假设作废；替代测试 test_frame_clear_rejects_cloud_transition_frames")
-def test_clouded_home_menu_is_reread_before_team_state_is_decided():
-    from types import SimpleNamespace
-    import numpy as np
-    from sanmou_assistant.game import Game
-    from sanmou_assistant.models import Profile, Point, TeamPolicy, Observation
-    cloud = np.zeros((1080,1920,3),np.uint8)
-    clear = np.ones_like(cloud)
-    full = np.full_like(cloud,2)
-    frames = iter([clear,full,full])
-    waits = []
-    game = Game.__new__(Game)
-    game.p = Profile(account="测试",main_city=Point(name="主城",x=607,y=291))
-    game.v = SimpleNamespace(navigation_close_point=lambda *a:(138,38), map_coordinates=lambda im:(100,100),
-        find=lambda im,*a,**kw:SimpleNamespace() if im is clear else None,
-        page=lambda im:"team" if im is full else "sandbox",
-        full_team=lambda im,key:Observation(key,wounded=False,strength=33000,maximum=33000))
-    game.d = SimpleNamespace(control=SimpleNamespace(sleep=waits.append),tap=lambda *a:None)
-    game.locate_team=lambda slot:cloud
-    game.capture=lambda *a:next(frames)
-    game.wait_transition=lambda im:im
-    game.save_image=lambda *a:None
-    game.home_matches_account=lambda im:True
-    game.selected_full_slot=lambda *a:True
-    game.v.full_team_rows=lambda im:{5:SimpleNamespace(x=128,y=674)}
-    game.v.home_team_visible=lambda *a:False
-    game.emit=lambda *a:None
-    result=game.scan_team(TeamPolicy(slot=5))
-    assert result.state=="home" and result.location==(100,100)
-    assert waits==[.8]

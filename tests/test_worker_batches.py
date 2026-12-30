@@ -101,38 +101,6 @@ def test_three_teams_are_all_read_before_continuous_dispatch(batch):
     assert worker.orders == 3
 
 
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_run_retries_unreadable_navigation_and_then_resumes_batch(tmp_path, monkeypatch):
-    from sanmou_assistant.game import RecognitionUnavailable
-    from types import SimpleNamespace
-    import sanmou_assistant.worker as module
-    profile = Profile(account='测试', main_city=Point(x=100,y=200), food_enabled=False)
-    worker = Worker(profile, tmp_path/'session', 'run', False)
-    game = FakeGame(worker)
-    device = SimpleNamespace(serial='test', width=1920, height=1080,
-        connect=lambda **kw:None, capture=lambda:'沙盘画面', launch_game=lambda *a:None, close=lambda:None)
-    monkeypatch.setattr(module, 'Device', lambda *a:device)
-    monkeypatch.setattr(module, 'Vision', lambda *a:SimpleNamespace(page=lambda *a:'sandbox'))
-    monkeypatch.setattr(module, 'Game', lambda *a:game)
-    monkeypatch.setattr(module, 'discover_cli', lambda *a:'test-cli')
-    monkeypatch.setattr(module, 'instances', lambda *a:[])
-    worker.process_pave = lambda *a:None
-    worker.bandits_due = lambda:False
-    rounds, waits, events = [], [], []
-    def process(*a):
-        rounds.append(1)
-        if len(rounds) == 1:
-            raise RecognitionUnavailable('出征页关闭按钮暂未识别')
-        return True
-    worker.process_team_batch = process
-    worker.wait_for_next_check = lambda *a:waits.append(1)
-    worker.publish = lambda k,v:events.append((k,v))
-    worker.run()
-    assert len(rounds) == 2 and len(waits) == 1, events
-    assert not any(k == 'error' for k,v in events)
-    assert any(k == 'status' and '重试' in v for k,v in events)
-
-
 def test_unconfirmed_dispatch_stops_only_that_team_this_round_then_retries_next_round(batch):
     from sanmou_assistant.game import DispatchUnconfirmed
     worker,game,teams = batch
@@ -170,118 +138,6 @@ def test_repeated_unconfirmed_dispatch_keeps_retrying_instead_of_stopping_the_te
     assert ('dispatch','main:1','战场') in game.calls
 
 
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_expiry_mid_dispatch_stops_target_fallback_then_refreshes_after_other_teams(batch,monkeypatch):
-    from sanmou_assistant.game import ObservationExpired
-    worker,game,teams = batch
-    worker.profile.targets.append(Point(name='备用战场',x=121,y=201,priority=2))
-    clock = [1000.0]
-    monkeypatch.setattr(time,'time',lambda:clock[0])
-    scan = game.scan_team
-    scanned = set()
-    def timed_scan(policy):
-        if policy.key not in scanned:
-            clock[0] = {'main:1':1000,'main:2':1001,'main:3':1050}[policy.key]
-            scanned.add(policy.key)
-        return scan(policy)
-    game.scan_team = timed_scan
-    original = game.dispatch
-    failed = []
-    def dispatch(policy,obs,point,kind):
-        if policy.key == 'main:2' and not failed:
-            failed.append(obs.observed_at)
-            game.calls.append(('expired',policy.key,point.name))
-            clock[0] = 1122
-            raise ObservationExpired('观测已过期')
-        original(policy,obs,point,kind)
-    game.dispatch = dispatch
-    worker.process_team_batch(game,teams)
-    calls = game.calls
-    assert [c[2] for c in calls if c[0]=='dispatch'] == ['战场','战场','战场']
-    assert calls.count(('expired','main:2','战场')) == 1
-    assert calls.count(('scan','main:2')) == 2
-    assert calls.count(('scan','main:1')) == 1
-    assert calls.count(('scan','main:3')) == 1
-    assert calls.index(('scan','main:2'),3) > calls.index(('dispatch','main:3','战场',False))
-    assert not any(worker.journal.pending(t.key) for t in teams)
-    assert worker.orders == 3
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_other_teams_expiring_in_queue_are_refreshed_as_one_bounded_batch(batch,monkeypatch):
-    worker,game,teams = batch
-    clock = [1000.0]
-    monkeypatch.setattr(time,'time',lambda:clock[0])
-    dispatch = game.dispatch
-    def slow_first(policy,*args,**kw):
-        dispatch(policy,*args,**kw)
-        if policy.key=='main:1':clock[0]+=125
-    game.dispatch = slow_first
-    worker.process_team_batch(game,teams)
-    assert [c[:2] for c in game.calls if c[0] in ('scan','dispatch')] == [
-        ('scan','main:1'),('scan','main:2'),('scan','main:3'),('dispatch','main:1'),
-        ('scan','main:2'),('scan','main:3'),('dispatch','main:2'),('dispatch','main:3')]
-    assert worker.orders == 3
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_repeated_expiry_is_bounded_and_never_creates_intent(batch,monkeypatch):
-    from sanmou_assistant.game import ObservationExpired
-    worker,game,teams = batch
-    clock = [1000.0]
-    monkeypatch.setattr(time,'time',lambda:clock[0])
-    worker.profile.targets.append(Point(name='备用战场',x=121,y=201,priority=2))
-    def expired(policy,obs,point,*args,**kwargs):
-        game.calls.append(('expired',policy.key,point.name))
-        clock[0]+=125
-        raise ObservationExpired('观测已过期')
-    game.dispatch = expired
-    worker.process_team_batch(game,teams[:1])
-    assert game.calls.count(('scan','main:1')) == 2
-    assert game.calls.count(('expired','main:1','战场')) == 2
-    assert not any(c[0]=='expired' and c[2]=='备用战场' for c in game.calls)
-    assert not worker.journal.pending('main:1')
-    assert worker.journal.db.execute('select count(*) from intents').fetchone()[0] == 0
-    assert worker.retry_at['main:1'] > clock[0]
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_expiry_refresh_rechecks_actual_state_instead_of_reusing_old_ready_team(batch,monkeypatch):
-    from sanmou_assistant.game import ObservationExpired
-    worker,game,teams = batch
-    def expired(policy,obs,point,*args,**kwargs):
-        game.calls.append(('expired',policy.key))
-        game.observations[policy.key] = Observation(policy.key,state='wounded',strength=33000,maximum=33000,wounded=True)
-        raise ObservationExpired('观测已过期')
-    game.dispatch = expired
-    worker.process_team_batch(game,teams[:1])
-    assert game.calls.count(('scan','main:1')) == 2
-    assert game.calls.count(('expired','main:1')) == 1
-    assert not worker.orders
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_slow_failed_target_does_not_open_next_target_with_expired_reading(batch,monkeypatch):
-    worker,game,teams = batch
-    clock = [1000.0]
-    monkeypatch.setattr(time,'time',lambda:clock[0])
-    worker.profile.targets.append(Point(name='备用战场',x=121,y=201,priority=2))
-    dispatch = game.dispatch
-    failed = []
-    def slow_failure(policy,obs,point,*a,**kw):
-        if not failed:
-            failed.append(True)
-            game.calls.append(('target-failed',point.name))
-            clock[0]+=125
-            raise GameError('目标没有允许动作')
-        dispatch(policy,obs,point,*a,**kw)
-    game.dispatch = slow_failure
-    worker.process_team_batch(game,teams[:1])
-    assert game.calls.count(('scan','main:1')) == 2
-    assert [c[2] for c in game.calls if c[0]=='dispatch'] == ['战场']
-    assert worker.orders == 1
-
-
 def test_network_recovery_interrupts_entire_batch_before_later_dispatch(batch):
     from sanmou_assistant.game import NetworkRecovered
     worker,game,teams = batch
@@ -309,33 +165,6 @@ def test_failed_read_isolated_but_unknown_page_still_stops(batch):
     game.ensure_sandbox = lambda: (_ for _ in ()).throw(GameError("异地登录"))
     with pytest.raises(GameError,match="异地登录"):
         worker.process_team_batch(game,teams)
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_three_unreadable_batches_stop_without_orders_or_clearing_pending(batch):
-    worker,game,teams = batch
-    game.fail_scan.update(p.key for p in teams)
-    ident = worker.journal.prepare(teams[0].key,'merit','战场')
-    worker.journal.finish(ident,'uncertain')
-    for _ in range(2):
-        assert not worker.process_team_batch(game,teams)
-    with pytest.raises(GameError,match='连续 3 批'):
-        worker.process_team_batch(game,teams)
-    assert not any(c[0] == 'dispatch' for c in game.calls)
-    assert worker.journal.pending(teams[0].key)[0][0] == ident
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_unrelated_bandit_batch_cannot_reset_unreadable_merit_batch(batch):
-    worker, game, teams = batch
-    game.fail_scan.update(p.key for p in teams[:2])
-    for _ in range(2):
-        worker.process_team_batch(game, teams[:2])
-        worker.process_team_batch(game, teams[2:])
-    with pytest.raises(GameError, match='连续 3 批'):
-        worker.process_team_batch(game, teams[:2])
-    assert worker.unreadable_teams[teams[0].key] == 3
-    assert teams[2].key not in worker.unreadable_teams
 
 
 def test_exhausted_bandits_skip_navigation_until_cycle_changes_or_assist_enabled(batch, monkeypatch):
@@ -384,27 +213,6 @@ def test_uncertain_member_locks_only_itself(batch):
         game.observations[policy.key] = Observation(policy.key,state='marching')
     worker.process_team_batch(game,teams)
     assert worker.orders == before
-
-
-@pytest.mark.parametrize("kind,accepted",[("merit",True),("return",False)])
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_confirmed_arrival_resolves_departure_but_does_not_resolve_failed_recall(batch,kind,accepted):
-    worker,game,teams = batch
-    ident = worker.journal.prepare(teams[0].key,kind,"目标")
-    worker.journal.finish(ident,"uncertain")
-    game.observations[teams[0].key] = Observation(teams[0].key,state="outside",strength=33000,maximum=33000,wounded=False)
-    worker.process_team_batch(game,teams[:1])
-    assert bool(worker.journal.pending(teams[0].key)) is not accepted
-    assert not any(c[0] == "dispatch" for c in game.calls)
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_stale_observation_and_order_limit_remain_enforced(batch):
-    worker,game,teams = batch
-    game.observations["main:1"] = Observation("main:1",observed_at=time.time()-130,state="home",strength=33000,maximum=33000,wounded=False,stamina=100,supply=100,auto_refill=True)
-    worker.max_orders = 1
-    assert worker.process_team_batch(game,teams)
-    assert [c[1] for c in game.calls if c[0] == "dispatch"] == ["main:2"]
 
 
 def test_existing_unknown_command_does_not_block_reconciliation_and_other_ready_teams(batch):
@@ -567,50 +375,6 @@ def test_stop_after_first_submission_prevents_the_second(batch):
     with pytest.raises(Stopped):
         worker.process_team_batch(game,teams)
     assert [c[1] for c in game.calls if c[0] == "dispatch"] == ["main:1"]
-
-
-@pytest.mark.skip(reason="0.7.4 起派兵/批次契约重写（角标闭环、卡位直提交、无颜色计数），旧断言作废；真机验证见 docs/50 与 docs/52")
-def test_run_coexists_with_periodic_bandits_without_interrupting_battle_batch(tmp_path,monkeypatch):
-    profile = Profile(account="测试",main_city=Point(x=100,y=200),targets=[Point(name="战场",x=120,y=200)])
-    for policy in profile.teams[:3]:
-        policy.role = "merit"
-    profile.teams[4].role = "bandits"
-    profile.dailies = {"bandits":True}
-    worker = Worker(profile,tmp_path,"run",False)
-    game = FakeGame(worker)
-    game.bandits = lambda commit: game.calls.append(("bandits",commit)) or False
-    class Device:
-        def __init__(self,*args):
-            self.serial,self.width,self.height = "test",1920,1080
-        def connect(self,**kwargs): pass
-        def capture(self): return "沙盘画面"
-        def launch_game(self,*args): pass
-        def close(self): pass
-    class Vision:
-        def __init__(self,*args): pass
-        def page(self,*args): return "sandbox"
-    monkeypatch.setattr("sanmou_assistant.worker.Device",Device)
-    monkeypatch.setattr("sanmou_assistant.worker.Vision",Vision)
-    monkeypatch.setattr("sanmou_assistant.worker.Game",lambda *args:game)
-    monkeypatch.setattr("sanmou_assistant.worker.discover_cli",lambda *args:"test-cli")
-    monkeypatch.setattr("sanmou_assistant.worker.instances",lambda *args:[])
-    clock = [1000.0]
-    monkeypatch.setattr("sanmou_assistant.worker.time.monotonic",lambda:clock[0])
-    rounds = [0]
-    def sleep(seconds):
-        rounds[0] += 1
-        clock[0] += seconds
-        if rounds[0] == 2:
-            raise Stopped()
-    worker.control.sleep = sleep
-    worker.do_dailies = lambda game, max_tasks=0:game.calls.append(("dailies",max_tasks))
-    worker.run()
-    substantive = [c for c in game.calls if c[0] in ("scan","dispatch","bandits")]
-    assert substantive[:7] == [("scan","main:1"),("scan","main:2"),("scan","main:3"),
-        ("dispatch","main:1","战场"),("dispatch","main:2","战场"),("dispatch","main:3","战场"),("bandits",True)]
-    assert sum(c[0] == "bandits" for c in substantive) == 1
-    assert worker.orders == 3
-    assert game.calls.index(("dailies",1)) > game.calls.index(("dispatch","main:3","战场"))
 
 
 @pytest.mark.parametrize("actual,expected",[((120,200),"城池"),((999,999),"山道")])

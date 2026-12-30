@@ -15,7 +15,7 @@ class SharedAddress:
         return f"{self.name}({self.x},{self.y})"
 
 
-def parse_addresses(text: str) -> list[SharedAddress]:
+def parse_addresses(text: str, *, keep_first_duplicate: bool = False) -> list[SharedAddress]:
     """Parse the whole paste or reject it; never silently import a valid prefix."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("请粘贴游戏地址，例如：涪县(300,300)")
@@ -41,7 +41,7 @@ def parse_addresses(text: str) -> list[SharedAddress]:
         if not (0 <= x <= 3000 and 0 <= y <= 3000):
             raise ValueError(f"坐标 ({x},{y}) 超出 0～3000 范围")
         coord = x, y
-        if coord in seen and seen[coord] != name:
+        if coord in seen and seen[coord] != name and not keep_first_duplicate:
             raise ValueError(f"坐标 ({x},{y}) 对应多个名称，请核对后添加")
         if coord not in seen:
             result.append(SharedAddress(name, x, y))

@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.14.0 — 2026-12-30
+
+正式公开发行（[v0.14.0](https://github.com/study-college/sanmou-assistant/releases/tag/v0.14.0)）：汇总自 `0.12.1` 以来的全部通用能力升级与实机修复——**亲卫队全面接入与分组硬闭环**、**多队共用铺路路线与调动点**、**派兵底座统一与读队/判页提速**、**弹窗遮挡治理与后期立国/不满编解耦**，以及**分队实时日志与自动保存交互**。详见 [RELEASE-0.14.0](docs/RELEASE-0.14.0.md)。
+- **亲卫队（`guard:1..3`）接入与分组硬闭环**（[vision.py](sanmou_assistant/vision.py)、[game.py](sanmou_assistant/game.py)、[worker.py](sanmou_assistant/worker.py)、[models.py](sanmou_assistant/models.py)、[ui.py](sanmou_assistant/ui.py)）：右侧头像列 `1/2` 与 `2/2` 自动切换、动态读取 1～3 支亲卫；详情页左上双图标分组核验（`team_page_group` + `ensure_team_group`）防跨组串读；动态定位「建筑内自动补兵」复选框并原子回写 `profile.json`；出征页分组切换与动态居中金框核验；亲卫低兵在已知建筑（或自然征兵角标）内原地等自动补兵、野外先回城，征兵完成切回可派态立即重读出击，修复拉线角标快照刷新 `line_snapshot` 时间戳的死循环；游戏禁止亲卫讨伐自动提示并跳过。
+- **自动铺路：多队共用路线、调动点与免战跳过**（[models.py](sanmou_assistant/models.py)、[worker.py](sanmou_assistant/worker.py)、[game.py](sanmou_assistant/game.py)、[ui.py](sanmou_assistant/ui.py)）：多支队伍可共用同一铺路路线前仆后继推进共享游标（`pave_route_teams`），单队重伤或低兵停手不阻塞同路线其余队；路线支持可选调动点（营帐/城池）；新增 `tile_truce` 识别免战地块并自动跳过。
+- **统一派兵底座、读队降耗与死锁修复**（[game.py](sanmou_assistant/game.py)、[worker.py](sanmou_assistant/worker.py)、[vision.py](sanmou_assistant/vision.py)、[team_markers.py](sanmou_assistant/team_markers.py)）：统一 `_tap_action_to_deployment`（百营帐慢帧防误补点）、`_select_deployment_card`（金框硬核验）与 `_marker_accepted`；`scan_team` 同批主城前置短路 + 城外复用缓存（全队 `scan` 耗时下降约 1/3），`needs_scan` 扣除冷却且 `team_reading_batch` 仅扫需读子集，冷启动免重复开隐藏面板；未知页限流（`6.98~15.31s` → `1.75~2.62s`）并剥离 `·`/`•` 圆点、允许小字 `2×` 原生放大复核；放行武勋 `backup + busy` 兵力达标回城；修正亿级武勋换算（`10^8`）；纠偏红色驻守角标 `guard-3.png` 与武卫营调动停留模板。
+- **弹窗遮挡治理与立国/不满编解耦**（[vision.py](sanmou_assistant/vision.py)、[game.py](sanmou_assistant/game.py)、[transport.py](sanmou_assistant/transport.py)）：小米渠道悬浮球自动拖入底部关闭区销毁；新增战斗撤退提示、体力不足提示与撤退选点弹窗处理；金色关闭叉号兼容「坐标分享」「添加收藏」弹窗并拒点敏感充值窗；城池宽详情半透明遮挡缩小按钮时多空白带轮换滑除并避开浮球；雪地高亮下放大按钮匹配增强；全面兼容立国后「同盟 / 国家」标签與「隐藏国家计划」、1～2 将不满编阵容读数、城内单建筑卡、无等级城池名核验与无自动征兵复选框调动出征。
+- **界面体验与架构门禁**（[ui.py](sanmou_assistant/ui.py)、[test_architecture_lints.py](tests/test_architecture_lints.py)、[test_domain_invariants.py](tests/test_domain_invariants.py)）：运行总览新增按工作队伍分标签的实时日志；`03 目标与铺路` 全子页签统一可滚动布局；征兵点支持单行清除、一键填全、一键清空与填完即自动保存（运行中自动热应用）；新增架构静态门禁与跨模块领域不变量契约测试。
+
+
 ## 0.12.1 — 2026-11-24
 
 正式公开发行（[v0.12.1](https://github.com/study-college/sanmou-assistant/releases/tag/v0.12.1)）：拉线与巡检效率提速、出征补兵稳健性修复与镜头快路护栏。详见 [RELEASE-0.12.1](docs/RELEASE-0.12.1.md)。

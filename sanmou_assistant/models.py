@@ -10,9 +10,13 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
-from .team_states import can_dispatch, label as marker_label
+from .team_states import LegacyObsState, MarkerState, can_dispatch, label as marker_label
+
+TeamGroup = Literal["main", "guard"]
+TeamRole = Literal["merit", "bandits", "pave", "line", "idle", "hidden"]
+RefillFallback = Literal["recall", "stop"]
 
 
 ACTION_NAMES = {"attack": "攻城", "occupy": "攻占", "guard": "驻守", "march": "行军"}
@@ -61,17 +65,17 @@ class Point:
 
 # 每支队伍只有一个任务角色；隐藏=不参与任何任务，也不被读取。
 # line=拉线：独立于刷武勋的新模块（用户 2026-11-12）。
-TEAM_ROLES = ("merit", "bandits", "pave", "line", "idle", "hidden")
-TEAM_ROLE_LABELS = {"merit": "刷武勋", "bandits": "讨贼", "pave": "铺路", "line": "拉线", "idle": "空闲", "hidden": "隐藏（不参与）"}
+TEAM_ROLES: tuple[TeamRole, ...] = ("merit", "bandits", "pave", "line", "idle", "hidden")
+TEAM_ROLE_LABELS: dict[TeamRole, str] = {"merit": "刷武勋", "bandits": "讨贼", "pave": "铺路", "line": "拉线", "idle": "空闲", "hidden": "隐藏（不参与）"}
 
 
 @dataclass
 class TeamPolicy:
     slot: int = 1
-    group: str = "main"
+    group: TeamGroup | str = "main"
     label: str = ""
-    # 唯一任务角色：刷武勋 / 讨贼 / 铺路 / 空闲 / 隐藏。
-    role: str = "idle"
+    # 唯一任务角色（见 TEAM_ROLES）。
+    role: TeamRole | str = "idle"
     # 隐藏前的角色，取消隐藏时还原；只记录非隐藏角色。
     saved_role: str = ""
     min_mode: str = "percent"
@@ -88,7 +92,7 @@ class TeamPolicy:
     # 拉线补兵：出征页出现「一键补兵」且兵力低于出击下限时点它（主城/营帐都可能出现）。
     refill_enabled: bool = True
     # 补不动（按钮不存在）时的兜底：recall=回城免费补兵；stop=停手留待下一轮。
-    refill_fallback: str = "recall"
+    refill_fallback: RefillFallback | str = "recall"
     # 游戏内「回城自动补兵」：读到的最新真值；None=未知（还没读过该队详情页）。
     auto_refill: Optional[bool] = None
     # 界面改动的「待写入」值：下一次访问该队详情页时才写回游戏；None=无待写入。
@@ -104,8 +108,8 @@ class TeamPolicy:
 
     @property
     def participating(self) -> bool:
-        """是否会参与派兵或铺路；隐藏和空闲都不参与。"""
-        return self.role in ("merit", "bandits", "pave", "line")
+        """是否会参与出征任务；隐藏和空闲都不参与。"""
+        return self.role not in ("idle", "hidden")
 
     def threshold(self, maximum: int) -> int:
         return math.ceil(maximum * self.minimum / 100) if self.min_mode == "percent" else self.minimum
@@ -116,6 +120,8 @@ class PaveRoute:
     """一条铺路路线：按顺序把队伍铺到各个目标坐标。
 
     points 每项为 [x, y] 或 [x, y, 名称]；名称只用于显示，不参与坐标核对。
+    rally_point 为可选调动点（营帐/城池）：配置后，队伍在主城或其他建筑里会先调动到此点，
+    再从调动点出发铺路；留空则直接从主城或当前位置出发。
     """
     name: str = "铺路路线"
     team: str = "main:2"
@@ -123,10 +129,9 @@ class PaveRoute:
     enabled: bool = False
     resume_after_return: bool = False
     replenish: str = "keep"
+    rally_point: Optional[Point] = None
 
 
-def pave_target(point) -> tuple[int, int]:
-    return int(point[0]), int(point[1])
 
 
 def pave_label(point) -> str:
@@ -231,14 +236,13 @@ class Profile:
         route_names = [r.name for r in self.pave_routes]
         route_set = set(route_names)
         keys = []
-        pave_used = []
         for t in self.teams:
             keys.append(t.key)
             if t.group not in ("main", "guard") or not 1 <= t.slot <= (5 if t.group == "main" else 3):
                 errors.append("队伍分组或槽位无效")
             if t.role not in TEAM_ROLES:
                 errors.append(f"{t.display} 的任务无效")
-            if t.saved_role and t.saved_role not in ("merit", "bandits", "pave", "line", "idle"):
+            if t.saved_role and (t.saved_role not in TEAM_ROLES or t.saved_role == "hidden"):
                 errors.append(f"{t.display} 的隐藏前任务无效")
             if type(t.refill_enabled) is not bool:
                 errors.append(f"{t.display} 的快速征兵必须是开关")
@@ -252,30 +256,20 @@ class Profile:
                 errors.append(f"{t.display} 的兵力下限无效")
             if not 0 <= t.stamina <= 200 or not 0 <= t.supply <= 100:
                 errors.append(f"{t.display} 的体力或补给无效")
-            if active and t.role in ("merit", "bandits") and t.group == "guard":
-                errors.append(f"{t.display} 的亲卫自动出征尚未实机验收，请先设为空闲")
             if t.role == "line":
-                if t.group != "main":
-                    errors.append(f"{t.display} 的拉线只能由主城队伍执行")
                 if active and not any(p.enabled for p in self.line_targets):
                     errors.append(f"{t.display} 未配置启用的拉线目标")
             if t.role == "pave":
-                if t.group != "main":
-                    errors.append(f"{t.display} 的铺路只能由主城队伍执行")
                 if not t.route:
                     errors.append(f"{t.display} 已设为铺路，但还没有选择路线")
                 elif t.route not in route_set:
                     errors.append(f"{t.display} 选择的铺路路线不存在")
-                else:
-                    pave_used.append(t.route)
             elif t.route:
                 errors.append(f"{t.display} 只有铺路任务才能指定路线")
             if t.role == "merit" and active and not any(p.enabled for p in self.targets):
                 errors.append(f"{t.display} 未配置启用的武勋目标")
         if len(keys) != len(set(keys)):
             errors.append("存在重复队伍槽位")
-        if len(pave_used) != len(set(pave_used)):
-            errors.append("同一条铺路路线只能分配给一支队伍")
         # 征兵点校验与目标一致（名称、坐标、优先级、指令），但始终可选：
         # 配置了拉线征兵点不会要求拉线目标，也不会拦刷武勋；缺地址只是该队不用备用点。
         # 拉线允许多队同一个点，所以征兵点不做跨条目重名检查。
@@ -298,8 +292,8 @@ class Profile:
                 errors.append(f"地点 {p.name!r} 的允许动作无效")
         team_keys = {t.key for t in self.teams}
         for key in self.line_backups:
-            if key not in team_keys or not key.startswith("main:"):
-                errors.append(f"拉线征兵点 {key!r} 不是有效的主城队伍")
+            if key not in team_keys:
+                errors.append(f"拉线征兵点 {key!r} 不是有效队伍")
         route_names = []
         for route in self.pave_routes:
             route_names.append(route.name)
@@ -307,8 +301,6 @@ class Profile:
                 errors.append("铺路路线名称须为 1～40 个字符")
             if route.team and route.team not in team_keys:
                 errors.append(f"铺路路线 {route.name!r} 的队伍不存在")
-            if route.team and not route.team.startswith("main:"):
-                errors.append(f"铺路路线 {route.name!r} 只能使用主城队伍，亲卫尚不支持铺路")
             # enabled 仅为旧配置兼容字段；是否执行只看有没有队伍选中这条路线。
             if not isinstance(route.enabled, bool):
                 errors.append(f"铺路路线 {route.name!r} 的启用状态无效")
@@ -324,6 +316,11 @@ class Profile:
                         or (len(point) == 3 and not isinstance(point[2], str))):
                     errors.append(f"铺路路线 {route.name!r} 含无效坐标")
                     break
+            if route.rally_point is not None:
+                rp = route.rally_point
+                if (not isinstance(rp, Point) or not rp.name.strip()
+                        or not 0 <= rp.x <= 3000 or not 0 <= rp.y <= 3000):
+                    errors.append(f"铺路路线 {route.name!r} 的调动点坐标或名称无效")
         if len(route_names) != len(set(route_names)):
             errors.append("铺路路线名称重复")
         if active and any(t.participating for t in self.teams) and (not self.main_city or not self.account):
@@ -344,7 +341,7 @@ class Profile:
             # 名称只保存用户可编辑的部分；界面状态后缀（（未拥有））不进配置。
             team.label = team_label(team.label)
             if team.role == "pave" and team.route:
-                owners[team.route] = team.key
+                owners.setdefault(team.route, team.key)
         for route in self.pave_routes:
             route.team = owners.get(route.name, "")
             route.enabled = bool(route.team)
@@ -506,6 +503,16 @@ class Profile:
                     raise ValueError("铺路路线格式不正确")
                 if "enabled" in route and type(route["enabled"]) is not bool:
                     raise ValueError("铺路路线启用状态必须是开关")
+                rp = route.get("rally_point")
+                if rp is not None:
+                    if not isinstance(rp, dict):
+                        raise ValueError("铺路路线调动点格式不正确")
+                    for name in ("x", "y", "priority", "capacity"):
+                        if name in rp and type(rp[name]) is not int:
+                            raise ValueError(f"地点 {name} 必须是整数")
+                    if "enabled" in rp and type(rp["enabled"]) is not bool:
+                        raise ValueError("地点启用状态必须是开关")
+                    route["rally_point"] = Point(**rp)
             data["teams"] = [TeamPolicy(**t) for t in data.get("teams", [])]
             data["targets"] = [Point(**t) for t in data.get("targets", [])]
             data["backups"] = [Point(**t) for t in data.get("backups", [])]
@@ -529,7 +536,7 @@ class Profile:
 class Observation:
     key: str
     observed_at: float = field(default_factory=time.time)
-    state: str = "unknown"
+    state: LegacyObsState | str = "unknown"
     strength: Optional[int] = None
     maximum: Optional[int] = None
     stamina: Optional[int] = None
@@ -544,7 +551,7 @@ class Observation:
     location: Optional[tuple[int, int]] = None
     note: str = ""
     # 单帧角标读出的真实状态（用户校准）；与 state 分开保存，state 仍按旧词表驱动调度。
-    marker_state: Optional[str] = None
+    marker_state: Optional[MarkerState | str] = None
     marker_label: Optional[str] = None
     marker_confidence: Optional[float] = None
     marker_at: Optional[float] = None
@@ -561,6 +568,44 @@ def observation_expired(profile: Profile, obs: Observation, now: Optional[float]
     return (time.time() if now is None else now) - obs.observed_at > max(120,profile.poll_seconds*2)
 
 
+def pave_route_teams(profile: Profile, route: PaveRoute) -> list[TeamPolicy]:
+    """返回分配到该铺路路线的全部队伍（支持多队共用；向下兼容仅设 route.team 的旧结构）。"""
+    assigned = [
+        t for t in profile.teams
+        if t.role == "pave" and t.route == route.name and t.group in ("main", "guard")
+    ]
+    if assigned:
+        return assigned
+    if route.team:
+        fallback = next(
+            (t for t in profile.teams if t.key == route.team and t.group in ("main", "guard")),
+            None,
+        )
+        if fallback is not None:
+            return [fallback]
+    return []
+
+
+def guard_refill_buildings(profile: Profile, policy: TeamPolicy) -> set[tuple[int, int]]:
+    """亲卫能“建筑内自动补兵”的已知坐标：主城、武勋备用点、拉线备用点与调动点。
+
+    亲卫不能用主城预备兵/辎重，只能在这些建筑里等。
+    """
+    points = [profile.main_city, profile.merit_backup, profile.line_backups.get(policy.key)]
+    if policy.role == "pave":
+        route = next((r for r in profile.pave_routes if r.name == policy.route), None)
+        if route is not None:
+            points.append(route.rally_point)
+    return {(p.x, p.y) for p in points if p is not None}
+
+
+def guard_at_refill_building(profile: Profile, policy: TeamPolicy, obs: Observation) -> bool:
+    """亲卫当前是否在可自动补兵的建筑里（主城状态、自然征兵角标或坐标等于已知建筑）。"""
+    if obs.state == "home" or getattr(obs, "marker_state", None) == "guard_recruiting":
+        return True
+    return bool(obs.location and tuple(obs.location) in guard_refill_buildings(profile, policy))
+
+
 def decide(profile: Profile, policy: TeamPolicy, obs: Observation, grain: Optional[int], phase: str = "", now: Optional[float] = None, food_gate: bool = True) -> Decision:
     if policy.role == "bandits":
         return bandit_decision(profile,policy,obs,grain,now,food_gate=food_gate)
@@ -574,6 +619,16 @@ def decide(profile: Profile, policy: TeamPolicy, obs: Observation, grain: Option
     marker = getattr(obs, "marker_state", None)
     if marker == "unknown":
         return Decision(reason="角标状态未识别，等下一次读取再派兵")
+    # 2026-12-04 实机修复：备用点（phase == "backup"）自然征兵期间角标显示为 busy，
+    # 只要已实时读到兵力达到出击下限且未重伤（沙盘回城弯箭头已在位），直接放行回城，不死等征满 100%。
+    if (phase == "backup" and marker == "busy"
+            and obs.state in ("recruiting", "outside")
+            and not obs.wounded
+            and obs.strength is not None and obs.maximum is not None
+            and obs.strength >= policy.threshold(obs.maximum)):
+        if policy.identity and obs.identity and obs.identity != policy.identity:
+            return Decision(reason="阵容与保存的校验信息不同，请重新确认队伍")
+        return Decision("return", f"城外兵力 {obs.strength}/{obs.maximum} 已达出击下限，返回主城")
     if marker is not None and not can_dispatch(marker):
         return Decision(reason=f"角标显示{marker_label(marker)}，本轮不派兵")
     if obs.state in ("marching", "returning", "guarding", "active", "fighting", "occupying", "paving"):
@@ -590,15 +645,32 @@ def decide(profile: Profile, policy: TeamPolicy, obs: Observation, grain: Option
         return Decision(reason="城外自然征兵中，等兵力达到出击下限再回城")
     if obs.state not in ("home", "outside"):
         return Decision(reason="队伍尚未确认空闲，保留当前任务")
+    if policy.group == "guard" and (obs.strength is None or obs.maximum is None):
+        return Decision(reason="亲卫兵力/上限未读到，等待现场重读")
     if food_gate and profile.food_enabled and grain is not None and grain < profile.food_low:
         return Decision(reason="全局粮食库存低于下限，等待补粮")
     if obs.strength is not None and obs.maximum is not None and obs.strength < policy.threshold(obs.maximum):
-        if profile.backup_enabled and profile.merit_backup is not None and grain is not None and grain >= profile.food_low:
-            return Decision("transfer", "兵力不足，调动到备用地点征满", profile.merit_backup)
+        if policy.group == "guard":
+            # 亲卫不能用辎重/主城预备兵，也没有一键补兵；只能在建筑内随时间恢复。
+            if guard_at_refill_building(profile, policy, obs):
+                if obs.auto_refill is False:
+                    return Decision(reason="亲卫建筑内自动补兵未开启；请在游戏里开启后等待兵力恢复")
+                return Decision(reason="亲卫建筑内自动补兵中，等待兵力达到出击下限（不点一键补兵）")
+            return Decision("guard_return", "亲卫低于出击线，先回主城/调动点等建筑内自动补兵")
+        if profile.backup_enabled and profile.merit_backup is not None:
+            if grain is not None and grain >= profile.food_low:
+                return Decision("transfer", "兵力不足，调动到备用地点征满", profile.merit_backup)
+            if grain is not None and grain < profile.food_low:
+                return Decision(
+                    reason=(f"兵力 {obs.strength} / 出击下限 {policy.threshold(obs.maximum)}，"
+                            f"且当前粮食 {grain} 低于阈值 {profile.food_low}，暂不调动备用点")
+                )
         return Decision(reason=f"兵力 {obs.strength} / 出击下限 {policy.threshold(obs.maximum)}，等待补兵")
-    # 有意策略（docs/16、docs/18）：在主城的队伍要求游戏内「回城自动补兵」处于开启状态。
+    # 有意策略：在主城的队伍要求游戏内「回城自动补兵」（亲卫为「建筑内自动补兵」）处于开启状态。
     # 这条对满兵队伍同样生效——脚本只提示、不替使用者改游戏设置；要打开请去游戏里操作。
     if obs.state == "home" and obs.auto_refill is False:
+        if policy.group == "guard":
+            return Decision(reason="亲卫建筑内自动补兵显示关闭；亲卫不能用预备兵，请先开启")
         return Decision(reason="主城回城自动补兵显示关闭，保留游戏设置")
     if obs.stamina is not None and obs.stamina < policy.stamina:
         return Decision(reason="等待体力达到设置下限")
@@ -667,6 +739,8 @@ def line_target_candidates(profile: "Profile", policy: TeamPolicy) -> list:
     """拉线目标全表（按优先级）。2026-11-21 林：当前目标不可派时按顺序试下一个，
     不再只取第一个原地空转（雨中血雨 1 队民港不可用时空转 70 分钟的教训）。"""
     return sorted([p for p in profile.line_targets if p.enabled], key=lambda p: p.priority)
+
+
 
 
 def line_backup_point(profile: "Profile", policy: TeamPolicy) -> Optional[Point]:

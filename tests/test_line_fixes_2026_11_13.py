@@ -171,7 +171,7 @@ def test_process_line_reads_one_hud_frame_for_decision(tmp_path):
     worker, _profile, _point = make_worker(tmp_path, minimum=95)
     worker.line_snapshot["main:1"] = (27482, 28200, time.time())
     game = FakeLineGame(np.zeros((1080, 1920, 3), np.uint8))
-    game.hud = {1: {"state": "busy", "label": "忙碌", "confidence": .94}}
+    game.hud = {"main:1": {"state": "busy", "label": "忙碌", "confidence": .94}}
     worker.process_line(game)
     assert game.scanned == 0, "有整帧角标和兵力缓存时不应再导航读队"
     assert game.dispatched and game.dispatched[0][0] == "line"
@@ -415,7 +415,6 @@ def test_line_fallback_recalls_and_waits_for_backup(tmp_path):
     # 用户 2026-11-13：拉线“拉不出去就回城”，不套用刷武勋的“到出击线才回城”。
     assert game.recalled[0][3] is True
     assert game.recalled[0][2] is None
-    assert policy.key in worker.line_backup
     worker.deleteLater()
 
 
@@ -468,14 +467,12 @@ def test_line_backup_transfers_to_the_configured_point(tmp_path):
     worker, profile, _point = make_worker(tmp_path)
     policy = profile.teams[0]
     profile.line_backups[policy.key] = Point(name="伏波营", x=592, y=655, enabled=True)
-    worker.line_backup.add(policy.key)
     game = FakeLineGame(np.zeros((1080, 1920, 3), np.uint8), fail_dispatch=False)
     obs = Observation("main:1", state="home", location=(100, 200), wounded=False,
                       strength=18000, maximum=28200)
     worker._line_transfer_backup(game, policy, obs)
     assert game.dispatched and game.dispatched[0][0] == "transfer"
     assert game.dispatched[0][1].name == "伏波营"
-    assert policy.key not in worker.line_backup
     worker.deleteLater()
 
 
@@ -498,13 +495,11 @@ def test_process_line_after_recall_transfers_home_to_backup(tmp_path):
     policy = profile.teams[0]
     profile.line_backups[policy.key] = Point(name="伏波营", x=592, y=655, enabled=True)
     profile.main_city = Point(name="主城", x=331, y=562, group="默认")
-    worker.line_backup.add(policy.key)
     game = FakeLineGame(np.zeros((1080, 1920, 3), np.uint8),
                         marker_state="idle", scan_state="home", fail_dispatch=False)
     worker.process_line(game)
     assert game.dispatched and game.dispatched[0][0] == "transfer"
     assert game.dispatched[0][1].name == "伏波营"
-    assert policy.key not in worker.line_backup
     worker.deleteLater()
 
 

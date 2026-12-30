@@ -115,7 +115,7 @@ def test_line_busy_with_backup_reads_once_not_every_poll(tmp_path):
     profile.line_backups[policy.key] = Point(name="太虚", x=755, y=644,
                                              actions=["attack", "occupy", "guard"])
     game = FakeGame(strength=30000, maximum=30000)
-    game.hud = {1: {"state": "busy", "label": "忙碌", "confidence": .94}}
+    game.hud = {"main:1": {"state": "busy", "label": "忙碌", "confidence": .94}}
     worker.line_snapshot[policy.key] = (30000, 30000, time.time())
     worker.line_last_marker[policy.key] = "busy"
     worker.process_line(game)

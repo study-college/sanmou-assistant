@@ -112,8 +112,9 @@ def test_profile_migration_and_validation(ready):
     with pytest.raises(ValueError):
         Profile.from_dict(bad)
     assert "已" not in " ".join(Profile().validate())
+    # 2026-11-26：亲卫与主城同级，不再有“亲卫自动出征未验收”的拦截。
     restored.teams[5].role = "merit"
-    assert any("亲卫" in e for e in restored.validate(active=True))
+    assert not any("亲卫" in e for e in restored.validate(active=True))
 
 
 def test_bandit_policy_uses_its_own_real_strength_limits(ready):

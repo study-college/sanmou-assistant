@@ -73,3 +73,41 @@ def test_ensure_hide_options_taps_only_unchecked_items():
     assert taps == [(game.HIDE_OPTION_X, 472)]
     assert any("已勾选" in message for _level, message in logs)
     assert any("全部勾选" in message for _level, message in logs)
+
+
+def test_hide_options_tolerates_missing_or_renamed_single_row():
+    game = Game.__new__(Game)
+    # 模拟“隐藏行军线”漏读，“隐藏同盟计划”立国后改名为“隐藏国家计划”，且“隐藏部队模型”未勾选。
+    y_by_label = {
+        "隐藏部队模型": 312,
+        "隐藏部队名字": 392,
+        "隐藏建筑名字": 552,
+        "隐藏战术指令": 632,
+        "隐藏国家计划": 712,
+    }
+    states = {312: False, 392: True, 552: True, 632: True, 712: False, 818: True}
+    taps = []
+
+    def fake_find(_image, labels, rect=None, exact=False):
+        for candidate in labels:
+            if candidate in y_by_label:
+                return Text(candidate, .99, 1493, y_by_label[candidate], (0, 0, 0, 0))
+        return None
+
+    game.v = types.SimpleNamespace(
+        hide_panel_visible=lambda image: True,
+        find=fake_find,
+        hide_option_checked=lambda image, x, y: True if (x, y) in taps else states[y],
+        joined=lambda _image, rect: "最低视角时自动触发设置",
+    )
+    game.d = types.SimpleNamespace(
+        tap=lambda x, y, delay=0: taps.append((round(x), round(y))),
+        control=types.SimpleNamespace(sleep=lambda _s: None),
+    )
+    game.capture = lambda *args: np.zeros((1080, 1920, 3), np.uint8)
+    game.log = lambda *args, **kwargs: None
+
+    rows = game._hide_option_rows(np.zeros((1080, 1920, 3), np.uint8))
+    assert rows is not None and len(rows) == 6
+    game._ensure_hide_options(np.zeros((1080, 1920, 3), np.uint8))
+    assert taps == [(game.HIDE_OPTION_X, 312), (game.HIDE_OPTION_X, 712)]

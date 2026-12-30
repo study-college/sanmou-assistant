@@ -265,11 +265,16 @@ class Device:
 
     def channel_float_center(self, package: str):
         """Read the SDK's actual native control; never infer its position from a game icon."""
+        info = self.channel_float_info(package)
+        return info["center"] if info is not None else None
+
+    def channel_float_info(self, package: str):
+        """读取小米渠道悬浮球的原生坐标以及福利白窗是否处于展开态。"""
         name = f"/sdcard/.sanmou-assistant-ui-{os.getpid()}.xml"
         try:
             self.shell("uiautomator", "dump", name, timeout=20)
             xml = self.shell("cat", name)
-            return channel_float_center(xml, package, self.width, self.height)
+            return channel_float_info(xml, package, self.width, self.height)
         finally:
             self.shell("rm", "-f", name)
 
@@ -420,15 +425,22 @@ class Device:
             self.control.sleep(.6)
 
 
-def channel_float_center(xml: str, package: str, width: int, height: int):
-    """Only a unique, visible Xiaomi SDK float in this game's native hierarchy qualifies."""
+def channel_float_info(xml: str, package: str, width: int, height: int):
+    """读取唯一可见的小米 SDK 悬浮球中心与福利菜单展开态。"""
     try:
         root = ET.fromstring(xml)
     except ET.ParseError:
         return None
     matches = []
+    menu_open = False
     for node in root.iter("node"):
-        if node.get("package") != package or node.get("resource-id") != package + ":id/is_float_icon":
+        if node.get("package") != package:
+            continue
+        rid = node.get("resource-id", "")
+        if rid in (package + ":id/mifloat_menu_parent", package + ":id/mifloat_menu_gridview"):
+            menu_open = True
+            continue
+        if rid != package + ":id/is_float_icon":
             continue
         bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
         if bounds is None or node.get("enabled") != "true":
@@ -436,10 +448,18 @@ def channel_float_center(xml: str, package: str, width: int, height: int):
         x1, y1, x2, y2 = map(int, bounds.groups())
         if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
             continue
-        if not (8 <= x2-x1 <= width*.2 and 8 <= y2-y1 <= height*.3):
+        if not (8 <= x2 - x1 <= width * .2 and 8 <= y2 - y1 <= height * .3):
             continue
-        matches.append(((x1+x2)/2*1920/width, (y1+y2)/2*1080/height))
-    return matches[0] if len(matches) == 1 else None
+        matches.append(((x1 + x2) / 2 * 1920 / width, (y1 + y2) / 2 * 1080 / height))
+    if len(matches) != 1:
+        return None
+    return {"center": matches[0], "menu_open": menu_open}
+
+
+def channel_float_center(xml: str, package: str, width: int, height: int):
+    """Only a unique, visible Xiaomi SDK float in this game's native hierarchy qualifies."""
+    info = channel_float_info(xml, package, width, height)
+    return info["center"] if info is not None else None
 
 
 def parse_touchscreen(capabilities: str):

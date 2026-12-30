@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import stat
 import time
 import uuid
@@ -28,22 +27,13 @@ class EvidenceLimitError(RuntimeError):
         self.path = path
 
 
-def unresolved(connection):
-    """All scopes: an old unresolved order must survive a later session/account."""
-    return bool(connection.execute(
-        "SELECT 1 FROM intents WHERE status IN ('prepared','uncertain','pending') LIMIT 1").fetchone()
-        or connection.execute(
-            "SELECT 1 FROM daily WHERE status IN ('prepared','uncertain','pending') LIMIT 1").fetchone())
-
-
 class EvidenceStore:
-    def __init__(self, folder: Path, protected=lambda: False, *, limits=None, clock=time.time):
+    def __init__(self, folder: Path, *, limits=None, clock=time.time):
         folder = Path(folder).resolve()
         # Only this new namespace is managed. Existing dated sessions/artifacts stay intact.
         base = folder.parent if folder.parent.name == "sessions" else folder
         self.root = base / "_evidence"
         self.session = folder.name
-        self.protected = protected
         self.limits = dict(LIMITS if limits is None else limits)
         self.clock = clock
         self.last_routine = {}
@@ -140,18 +130,12 @@ def main():
     if accounts.is_dir():
         roots.extend(sorted(path for path in accounts.glob("account-*") if path.is_dir()))
     for root in roots:
-        database = root / "sessions/runtime.sqlite"
-        connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) if database.exists() else None
-        try:
-            store = EvidenceStore(root / "sessions/maintenance", lambda connection=connection: unresolved(connection) if connection else True)
-            if args.prune:
-                for category in LIMITS:
-                    store.prune(category)
-            print(json.dumps({"root": str(store.root), "bytes": {k: sum(x[1] for x in store.files(k)) for k in LIMITS},
-                              "limits": LIMITS, "pruned_files": store.pruned_files, "pruned_bytes": store.pruned_bytes}, ensure_ascii=False))
-        finally:
-            if connection:
-                connection.close()
+        store = EvidenceStore(root / "sessions/maintenance")
+        if args.prune:
+            for category in LIMITS:
+                store.prune(category)
+        print(json.dumps({"root": str(store.root), "bytes": {k: sum(x[1] for x in store.files(k)) for k in LIMITS},
+                          "limits": LIMITS, "pruned_files": store.pruned_files, "pruned_bytes": store.pruned_bytes}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

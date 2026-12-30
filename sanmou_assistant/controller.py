@@ -94,6 +94,7 @@ class AccountRuntimeSnapshot:
         self.merit: Optional[dict] = None
         self.orders = 0
         self.active_slots: Optional[list[int]] = None
+        self.guard_slots: Optional[list[int]] = None
         self.observations: dict[str, dict] = {}
         self.decisions: dict[str, dict] = {}
         self.team_activity: dict[str, dict] = {}
@@ -173,8 +174,10 @@ class AccountRuntimeSnapshot:
             elif kind == "merit" and isinstance(value, dict):
                 self.merit = dict(value)
             elif kind == "team_presence" and isinstance(value, dict):
-                slots = value.get("slots")
+                slots = value.get("main", value.get("slots"))
+                guard = value.get("guard")
                 self.active_slots = sorted(int(s) for s in slots) if slots is not None else None
+                self.guard_slots = sorted(int(s) for s in guard) if guard is not None else None
             elif kind == "observation" and isinstance(value, dict):
                 key = str(value.get("key") or "")
                 if key:
@@ -211,9 +214,10 @@ class AccountRuntimeSnapshot:
         with self.lock:
             teams = []
             for team in profile.teams:
-                if team.group != "main":
+                if team.group not in ("main", "guard"):
                     continue
-                present = self.active_slots is None or team.slot in self.active_slots
+                known = self.active_slots if team.group == "main" else self.guard_slots
+                present = known is None or team.slot in known
                 obs = self.observations.get(team.key)
                 dec = self.decisions.get(team.key)
                 act = self.team_activity.get(team.key)
@@ -255,6 +259,7 @@ class AccountRuntimeSnapshot:
                 "merit": copy.deepcopy(self.merit),
                 "orders": self.orders,
                 "active_slots": list(self.active_slots) if self.active_slots is not None else None,
+                "guard_slots": list(self.guard_slots) if self.guard_slots is not None else None,
                 "teams": teams,
                 "pave_progress": copy.deepcopy(self.pave_progress),
                 "targets": summarize_targets(profile),
