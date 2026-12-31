@@ -14,8 +14,8 @@ from PySide6.QtCore import QThread, Signal
 
 from .game import (DispatchUnconfirmed, Game, GameError,
                    LineRefillUnavailable, NavigationRecovered, NetworkRecovered, ObservationExpired,
-                   PavePointUnavailable, PaveUnknown, RecognitionUnavailable, TargetNotSelectable,
-                   TeamAbsent, TileTruce)
+                   PavePointUnavailable, PaveUnknown, RecognitionUnavailable, StaminaInsufficient,
+                   TargetNotSelectable, TeamAbsent, TileTruce)
 from .evidence import EvidenceStore
 from .journal import Journal
 from .models import (Decision, Observation, Point, Profile, decide,
@@ -98,6 +98,7 @@ class Worker(QThread):
         self.journal = None
         self.next_bandit_check = 0.0
         self.next_daily_check = {}
+        self._daily_done_announced: set[tuple[str, str]] = set()
         self.initial_pending = set()
         self.unreadable_batches = 0
         self.unreadable_batch_counts = {}
@@ -1134,10 +1135,23 @@ class Worker(QThread):
                                   "reason": "亲卫低于出击线，回建筑内自动补兵"})
         return True
 
+    def _stamina_wait_seconds(self, error: StaminaInsufficient) -> int:
+        if (error.current is not None and error.required is not None
+                and error.required > error.current):
+            return max(60, (error.required - error.current) * 180)
+        return max(600, self.profile.retry_seconds)
+
     def defer_team(self, key, error):
-        delay = (self.unconfirmed_delay(key) if isinstance(error, DispatchUnconfirmed)
-                 else self.profile.poll_seconds if isinstance(error, (RecognitionUnavailable, ObservationExpired))
-                 else self.profile.retry_seconds)
+        if isinstance(error, StaminaInsufficient):
+            delay = self._stamina_wait_seconds(error)
+        elif isinstance(error, TileTruce):
+            delay = min(max(error.seconds + 5, 30), 1800) if error.seconds > 0 else self.profile.retry_seconds
+        elif isinstance(error, DispatchUnconfirmed):
+            delay = self.unconfirmed_delay(key)
+        elif isinstance(error, (RecognitionUnavailable, ObservationExpired)):
+            delay = self.profile.poll_seconds
+        else:
+            delay = self.profile.retry_seconds
         self.retry_at[key] = time.time() + delay
         self.retry_reason[key] = str(error)
 
@@ -1422,6 +1436,18 @@ class Worker(QThread):
                             break
                         except NetworkRecovered:
                             raise
+                        except StaminaInsufficient as exc:
+                            wait_sec = self._stamina_wait_seconds(exc)
+                            game.log(f"{exc}；安静等待约 {math.ceil(wait_sec / 60)} 分钟回体后再试", "INFO")
+                            game.ensure_sandbox()
+                            failure = exc
+                            break
+                        except TileTruce as exc:
+                            wait_sec = min(max(exc.seconds + 5, 30), 1800) if exc.seconds > 0 else self.profile.retry_seconds
+                            game.log(f"{policy.display} / {point.name}：{exc}；尝试下一个目标或约 {math.ceil(wait_sec / 60)} 分钟后重试", "INFO")
+                            game.ensure_sandbox()
+                            failure = exc
+                            continue
                         except DispatchUnconfirmed as exc:
                             game.log(f"{policy.display} / {point.name}：{exc}","INFO")
                             game.ensure_sandbox()
@@ -1793,9 +1819,10 @@ class Worker(QThread):
             except GameError as exc:
                 game.log(f"铺路调动前账号核对失败：{exc}", "WARN")
                 return False
-        # 关掉一键补兵时直接按当前兵力校验下限；主城不会自动给队伍补兵，提醒使用者调低下限后停止本队。
+        # 关掉一键补兵且已在基地时按当前兵力校验下限；野外残兵调动回调动点补兵时不拦截，也不在野外要求一键补兵按钮。
+        at_base = self._pave_at_base(obs, route)
         low, floor = self._pave_low_strength(policy, obs)
-        if not policy.refill_enabled and low:
+        if at_base and not policy.refill_enabled and low:
             where = "主城" if self._pave_at_home(obs) else "当前位置"
             extra = "主城不会自动给队伍补兵，请调低出击下限、开启一键补兵或手动补兵" if where == "主城" else "请调低出击下限或开启一键补兵"
             self._pave_finish(
@@ -1803,7 +1830,8 @@ class Worker(QThread):
                 f"{where}兵力 {obs.strength}/{obs.maximum or '?'} 低于出击下限 {floor}（{extra}）")
             return False
         try:
-            game.dispatch(policy, obs, rally, "pave_transfer")
+            eff_policy = policy if at_base else replace(policy, refill_enabled=False)
+            game.dispatch(eff_policy, obs, rally, "pave_transfer")
         except LineRefillUnavailable as exc:
             where = "主城" if self._pave_at_home(obs) else "当前位置"
             hint = "请调低出击下限或补充兵力后重试" if where == "主城" else "留在当前位置等待处理"
@@ -1829,6 +1857,39 @@ class Worker(QThread):
         self.publish("decision", {"team": policy.key, "action": "transfer",
                                   "reason": f"铺路：调动至调动点 {point_label(rally)}，到达后继续第 {idx+1} 段"})
         return True
+
+    def _pave_return_for_refill(self, game, route, policy, obs, idx, floor):
+        """毛地模式：野外兵力跌破该队出击下限时，优先调动回调动点补兵，未设调动点则撤回主城补兵。"""
+        if route.rally_point is not None:
+            game.log(
+                f"{policy.display} 毛地：野外兵力 {obs.strength}/{obs.maximum or '?'} 低于出击下限 {floor}，"
+                f"先调动回 {point_label(route.rally_point)} 补满兵再继续第 {idx+1} 段",
+                "INFO",
+            )
+            return self._pave_transfer_to_rally(game, route, policy, obs, idx)
+        if obs.location is not None and obs.wounded is False:
+            try:
+                game.recall(policy, obs, line=True)
+            except NetworkRecovered:
+                raise
+            except GameError as exc:
+                self.retry_at[f"pave:{route.name}:{policy.key}"] = time.time() + self.profile.retry_seconds
+                game.log(f"{policy.display} 毛地低兵返回主城未完成：{exc}，稍后自动重试", "WARN")
+                try:
+                    game.ensure_sandbox()
+                except GameError:
+                    pass
+                return False
+            self.retry_at.pop(f"pave:{route.name}:{policy.key}", None)
+            self.pave_strength.pop(policy.key, None)
+            self.pave_busy_checked.pop(policy.key, None)
+            msg = f"毛地：野外兵力 {obs.strength}/{obs.maximum or '?'} 低于出击下限 {floor}，已返回主城补满后再继续第 {idx+1} 段"
+            game.log(f"{policy.display} {msg}", "INFO")
+            self.publish("decision", {"team": policy.key, "action": "return", "reason": msg})
+            self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
+            return True
+        self.retry_at[f"pave:{route.name}:{policy.key}"] = time.time() + self.profile.retry_seconds
+        return False
 
     def process_pave(self, game):
         """游标可连续跳过无攻占点；支持多支队伍共用同一条铺路路线前仆后继往前推进。
@@ -2042,6 +2103,8 @@ class Worker(QThread):
                             continue
                     if pave_at_point(obs, target):
                         idx, status = self._advance_pave(route, policy, idx, fingerprint)
+                        if route.forage_mode:
+                            self.pave_strength.pop(policy.key, None)
                         game.log(f"{policy.display} 已铺到 ({target[0]},{target[1]})"
                                  + ("，路线完成" if status == "done" else "，继续下一段"))
                         if status == "done":
@@ -2092,7 +2155,26 @@ class Worker(QThread):
                         self._pave_transfer_to_rally(game, route, policy, obs, idx)
                         break
                     at_base = self._pave_at_base(obs, route)
+                    if route.forage_mode and not at_base and (
+                            obs.note == "铺路快照" or policy.key not in self.pave_strength or obs.strength is None):
+                        fresh = self.observe_team(game, policy)
+                        if fresh is None:
+                            break
+                        obs = fresh
+                        if obs.strength is not None:
+                            self.pave_strength[policy.key] = (obs.strength, obs.maximum, obs.wounded)
+                        if obs.state == "wounded" or obs.wounded is True:
+                            if not shared_route:
+                                self.journal.set_pave(route.name, idx, "recovering", "重伤中，等待现场确认恢复")
+                            self.publish("decision", {"team": policy.key, "action": "wait", "reason": "铺路：等待重伤恢复"})
+                            break
+                        if not self._pave_can_act(obs, route) or obs.wounded is not False or not obs.strength:
+                            break
+                        at_base = self._pave_at_base(obs, route)
                     low, floor = self._pave_low_strength(policy, obs)
+                    if route.forage_mode and not at_base and low:
+                        self._pave_return_for_refill(game, route, policy, obs, idx, floor)
+                        break
                     if at_base and not policy.refill_enabled and low:
                         where = "主城" if self._pave_at_home(obs) else "调动点"
                         extra = ("主城不会自动给队伍补兵，请调低出击下限、开启一键补兵或手动补兵"
@@ -2117,7 +2199,7 @@ class Worker(QThread):
                     ident = self.journal.begin_pave(policy.key, route.name, idx, f"攻占 {target}",
                                                     origin, fingerprint)
                     try:
-                        if at_base:
+                        if at_base or route.forage_mode:
                             game.pave_dispatch(policy, obs, target, ident)
                         else:
                             try:
@@ -2129,8 +2211,12 @@ class Worker(QThread):
                                                        "停止时命令已落盘，结果未知")
                         raise
                     except LineRefillUnavailable as exc:
-                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", f"补兵不足停止：{exc}")
+                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", f"补兵不足暂缓：{exc}")
                         game.ensure_sandbox()
+                        if route.forage_mode and not at_base:
+                            _, floor_need = self._pave_low_strength(policy, obs)
+                            self._pave_return_for_refill(game, route, policy, obs, idx, floor_need)
+                            break
                         where = "主城" if self._pave_at_home(obs) else "调动点" if self._pave_at_rally(obs, route) else "当前位置"
                         hint = "请调低出击下限或补充兵力后重试" if where == "主城" else "队伍已留在调动点/原地"
                         self._pave_finish(game, route, policy, idx, f"{where}无法补足兵力：{exc}（{hint}）")
@@ -2159,17 +2245,33 @@ class Worker(QThread):
                     except NetworkRecovered:
                         self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", "网络重连，未提交")
                         raise
-                    except TileTruce as exc:
-                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle",
-                                                 f"目标免战中（剩余 {exc.remaining}）")
-                        wait_sec = min(max(exc.seconds + 5, 30), 1800) if exc.seconds > 0 else self.profile.retry_seconds
-                        self.retry_at[f"pave:{route.name}"] = time.time() + wait_sec
-                        msg = f"目标 ({target[0]},{target[1]}) 当前处于免战期（剩余 {exc.remaining}），约 {wait_sec} 秒后自动重试"
-                        game.log(f"{policy.display} 铺路段 {idx+1} 暂缓：{msg}", "WARN")
+                    except StaminaInsufficient as exc:
+                        self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", f"体力不足暂缓：{exc}")
+                        wait_sec = (max(60, (exc.required - exc.current) * 180)
+                                    if (exc.current is not None and exc.required is not None and exc.required > exc.current)
+                                    else max(600, self.profile.retry_seconds))
+                        self.retry_at[f"pave:{route.name}:{policy.key}"] = time.time() + wait_sec
+                        mins = math.ceil(wait_sec / 60)
+                        msg = f"{exc}，安静等待约 {mins} 分钟回体后继续"
+                        game.log(msg, "INFO")
                         self.publish("decision", {"team": policy.key, "action": "wait", "reason": msg})
                         self.publish("pave", self.pave_event(route, policy.key, idx, "waiting"))
                         game.ensure_sandbox()
                         break
+                    except TileTruce as exc:
+                        idx, status = self._advance_pave(
+                            route, policy, idx, fingerprint,
+                            f"目标处于免战期（剩余 {exc.remaining}），直接跳过：{exc}", ident)
+                        game.log(f"{policy.display} 铺路第 {idx} 段 {target} 处于免战期（剩余 {exc.remaining}），"
+                                 "直接跳过并继续下一段", "INFO")
+                        try:
+                            game.ensure_sandbox()
+                        except GameError:
+                            pass
+                        if status == "done":
+                            break
+                        progress = self.journal.pave_progress(route.name)
+                        continue
                     except GameError as exc:
                         self.journal.settle_pave(ident, "rejected", route.name, idx, "idle", f"未提交：{exc}")
                         game.log(f"{policy.display} 铺路段 {idx+1} 未派出：{exc}", "WARN")
@@ -2631,6 +2733,24 @@ class Worker(QThread):
                     break
                 except NetworkRecovered:
                     raise
+                except StaminaInsufficient as exc:
+                    wait_sec = (max(60, (exc.required - exc.current) * 180)
+                                if (exc.current is not None and exc.required is not None and exc.required > exc.current)
+                                else max(600, self.profile.retry_seconds))
+                    self.retry_at[f"line:{policy.key}"] = time.time() + wait_sec
+                    mins = math.ceil(wait_sec / 60)
+                    game.log(f"{exc}；拉线暂停约 {mins} 分钟等待回体", "INFO")
+                    self.publish("decision", {"team": policy.key, "action": "wait",
+                                              "reason": f"体力不足，等待约 {mins} 分钟回体"})
+                    game.ensure_sandbox()
+                    break
+                except TileTruce as exc:
+                    wait_sec = min(max(exc.seconds + 5, 30), 1800) if exc.seconds > 0 else 600
+                    self.line_target_blocked[(policy.key, target.x, target.y)] = time.time() + wait_sec
+                    game.log(f"{policy.display} / {point_label(target)}：{exc}；"
+                             f"该目标冷却约 {math.ceil(wait_sec / 60)} 分钟，按顺序试下一个拉线目标", "INFO")
+                    game.ensure_sandbox()
+                    continue
                 except TargetNotSelectable as exc:
                     self._line_target_failed(game, policy, target, exc)
                     continue
@@ -2800,7 +2920,10 @@ class Worker(QThread):
                 complete = self.journal.daily(task)[0] in ("done", "unavailable")
             recurring = task in ("drill", "alliance_rewards")
             if complete and not recurring:
-                self.publish("daily", {"task":task,"result":"今日已完成，跳过页面和点击"})
+                done_key = (task, cycle_key(task))
+                if done_key not in self._daily_done_announced:
+                    self._daily_done_announced.add(done_key)
+                    self.publish("daily", {"task": task, "result": "今日已完成，跳过页面和点击"})
                 continue
             retry_key = (task, cycle_key(task))
             if max_tasks and not recurring and time.monotonic() < self.next_daily_check.get(retry_key, 0):

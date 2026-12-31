@@ -398,6 +398,9 @@ class PaveRouteDialog(QDialog):
         rally_row.addWidget(button("粘贴识别", self.paste_rally_from_clipboard))
         rally_row.addWidget(button("清除", self.clear_rally))
         layout.addLayout(rally_row)
+        self.forage_mode = QCheckBox("毛地模式（打高级资源地：野外兵力低于本队出击下限时，先回调动点/主城补满再打下一块）")
+        self.forage_mode.setChecked(bool(options.get("forage_mode", False)))
+        layout.addWidget(self.forage_mode)
         self.list = QListWidget()
         for point in points:
             self.add_entry(point)
@@ -478,7 +481,7 @@ class PaveRouteDialog(QDialog):
         self.list.addItem(entry)
 
     def options(self):
-        return {"rally_point": self._rally_point}
+        return {"rally_point": self._rally_point, "forage_mode": self.forage_mode.isChecked()}
 
     def add_pasted(self):
         if self.add_text(self.paste.text().strip()):
@@ -1619,16 +1622,21 @@ class Window(QMainWindow):
         row.addStretch()
         inner.addLayout(row)
         self.collapsible(inner, "路线规则与恢复",
-                         "点“编辑路线”可设置可选调动点（营帐/城池）并粘贴游戏地址或坐标。"
-                         "支持多支队伍共用同一条铺路路线前仆后继推进，任一队打下或确认无攻占指令即推进到下一段；"
-                         "单队重伤或无法补兵时仅停止该队，其余同路线队伍继续往前铺。"
-                         "配置调动点后，队伍在主城会先调动过去再出发铺路；修改调动点不会重置已完成进度。")
+                         "点“编辑路线”可设置可选调动点（营帐/城池）、勾选“毛地模式”并粘贴游戏地址或坐标。"
+                         "遇到已被占领或处于免战期的地块会自动跳过推进下一块；开启“毛地模式”打高级地时，"
+                         "野外战后兵力跌破该队出击下限会先回调动点/主城补满再打，避免残兵硬撞白耗体力。"
+                         "支持多支队伍共用同一条路线前仆后继推进；修改调动点或毛地模式不会重置已完成进度。")
         layout.addWidget(f)
         layout.addStretch()
 
     @staticmethod
-    def _pave_route_text(points, rally_point=None):
-        prefix = f"[调动 {point_label(rally_point)}] " if rally_point is not None else ""
+    def _pave_route_text(points, rally_point=None, forage_mode=False):
+        tags = []
+        if forage_mode:
+            tags.append("[毛地]")
+        if rally_point is not None:
+            tags.append(f"[调动 {point_label(rally_point)}]")
+        prefix = (" ".join(tags) + " ") if tags else ""
         body = pave_summary(points) if points else "（尚未添加坐标）"
         return prefix + body
 
@@ -1650,12 +1658,12 @@ class Window(QMainWindow):
         owners = [team.display for team in self.profile.teams if team.role == "pave" and team.route == route.name]
         item(t, r, 0, route.name)
         item(t, r, 1, "、".join(owners) if owners else "未分配", False)
-        item(t, r, 2, self._pave_route_text(route.points, route.rally_point), False)
+        item(t, r, 2, self._pave_route_text(route.points, route.rally_point, route.forage_mode), False)
         item(t, r, 3, str(len(route.points)), False)
         editor = QPushButton("编辑路线 ✎")
         editor._points = [list(p) for p in route.points]
-        editor._options = {"rally_point": copy.deepcopy(route.rally_point)}
-        editor.setToolTip("设置调动点、粘贴游戏地址、调整顺序、删除坐标点")
+        editor._options = {"rally_point": copy.deepcopy(route.rally_point), "forage_mode": bool(route.forage_mode)}
+        editor.setToolTip("设置调动点、毛地模式、粘贴游戏地址、调整顺序、删除坐标点")
         editor.clicked.connect(lambda _, b=editor: self.edit_pave_route(b))
         t.setCellWidget(r, 4, editor)
 
@@ -1697,7 +1705,11 @@ class Window(QMainWindow):
         b._options = dialog.options()
         for r in range(self.pave_table.rowCount()):
             if self.pave_table.cellWidget(r, 4) is b:
-                item(self.pave_table, r, 2, self._pave_route_text(points, b._options.get("rally_point")), False)
+                item(
+                    self.pave_table, r, 2,
+                    self._pave_route_text(points, b._options.get("rally_point"), bool(b._options.get("forage_mode"))),
+                    False,
+                )
                 item(self.pave_table, r, 3, str(len(points)), False)
                 break
         self.sync_routes_from_table()

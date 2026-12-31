@@ -1751,15 +1751,18 @@ class Vision:
                     if current is not None and current >= 0 and capacity is not None and capacity > 0:
                         candidates.append((current, capacity))
             return candidates[0] if len(candidates) == 1 else None
-        hsv = cv2.cvtColor(image[37:88, 1100:1288], cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(image[35:89, 1096:1289], cv2.COLOR_BGR2HSV)
         cleaned_images = []
-        for saturation, brightness in ((65, 150), (90, 170)):
+        for idx, (saturation, brightness) in enumerate(((65, 132), (88, 142))):
             mask = cv2.inRange(hsv, (0, 0, brightness), (179, saturation, 255))
-            # 满仓后的库存是红字，容量仍是白字；同一行一起读取，
+            # 满仓后的库存是红字，容量仍是白/浅灰字；同一行一起读取，
             # 否则只剩容量，原图检测又常把库存和容量拆成两段。
             mask |= cv2.inRange(hsv, (0, 100, brightness), (10, 255, 255))
             mask |= cv2.inRange(hsv, (170, 100, brightness), (179, 255, 255))
-            cleaned_images.append(cv2.cvtColor(255-mask, cv2.COLOR_GRAY2BGR))
+            canvas = cv2.cvtColor(255-mask, cv2.COLOR_GRAY2BGR)
+            if idx:
+                canvas = cv2.copyMakeBorder(canvas, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+            cleaned_images.append(canvas)
         # 两种独立滤色的完整库存/容量必须一致；不完整、低置信度或冲突走原检测兜底。
         if callable(getattr(self, "ocr", None)):
             direct = []
@@ -1774,8 +1777,8 @@ class Vision:
             results.append(reading(self.read(cleaned, (0, 0, cleaned.shape[1], cleaned.shape[0]))))
         if all(value is not None for value in results):
             return results[0][0] if results[0] == results[1] else None
-        # 满仓红字等样式仍需两个原图完整读数一致；不能从带玩家名前缀的残缺数字取值。
-        raw = [reading(self.read(image, rect)) for rect in ((1100, 35, 1288, 87), (1050, 32, 1290, 93))]
+        # 满仓红字及百万级暗灰容量（V≈145）仍需两个原图完整读数一致；不能从带玩家名前缀的残缺数字取值。
+        raw = [reading(self.read(image, rect)) for rect in ((1096, 32, 1290, 93), (1050, 32, 1290, 93))]
         return raw[0][0] if raw[0] is not None and raw[0] == raw[1] else None
 
     def map_coordinates(self, image, rect=(630, 550, 1290, 825)) -> tuple[int, int] | None:
@@ -2079,29 +2082,55 @@ class Vision:
             return None
         return min(1.0, cols / 204.0)
 
-    def deployment_stamina(self, image) -> int | None:
-        """读取出征页右侧当前选中部队的实时体力值（如「体力 64(不消耗)」「体力 185(-15)」）。"""
+    def deployment_stamina_info(self, image) -> tuple[int, int | None] | None:
+        """读取出征页右侧当前选中部队的实时体力与本次动作实际消耗。
+
+        例如：「体力 64(不消耗)」→ (64, 0)；「体力 19(-20)」→ (19, 20)；
+        兼容双框重叠粘连（如 spans=['体力', '21', '1(-20)'] → (21, 20)）。
+        括号部分未读清时返回 (current, None)。
+        """
         if image is None or getattr(image, "ndim", 0) != 3 or image.shape[:2] != (1080, 1920):
             return None
         spans = self.read(image, (1615, 695, 1905, 755), minimum=.60)
         label = next((s for s in spans if "体力" in s.text), None)
         if label is None:
             return None
-        for s in sorted(spans, key=lambda t: t.x):
-            if s is label or s.x <= label.x + 15 or abs(s.y - label.y) > 25:
-                continue
+        right_spans = [
+            s for s in sorted(spans, key=lambda t: t.x)
+            if s is not label and s.x > label.x + 15 and abs(s.y - label.y) <= 25
+        ]
+        current: int | None = None
+        for s in right_spans:
             m = re.match(r"(\d{1,3})", s.text.replace(" ", ""))
             if m:
                 val = int(m.group(1))
                 if 0 <= val <= 300:
-                    return val
-        # 兼容“体力64(不消耗)”粘连成同一词
-        m = re.search(r"体力\D{0,2}(\d{1,3})", label.text.replace(" ", ""))
-        if m:
-            val = int(m.group(1))
-            if 0 <= val <= 300:
-                return val
-        return None
+                    current = val
+                    break
+        if current is None:
+            m = re.search(r"体力\D{0,2}(\d{1,3})", label.text.replace(" ", ""))
+            if m:
+                val = int(m.group(1))
+                if 0 <= val <= 300:
+                    current = val
+        if current is None:
+            return None
+        row_text = "".join(s.text.replace(" ", "") for s in [label, *right_spans])
+        cost: int | None = None
+        if "不消耗" in row_text:
+            cost = 0
+        else:
+            mc = re.search(r"[（(][-－—]\s*(\d{1,3})[)）]", row_text)
+            if mc:
+                cval = int(mc.group(1))
+                if 0 <= cval <= 300:
+                    cost = cval
+        return current, cost
+
+    def deployment_stamina(self, image) -> int | None:
+        """读取出征页右侧当前选中部队的实时体力值（如「体力 64(不消耗)」「体力 185(-15)」）。"""
+        info = self.deployment_stamina_info(image)
+        return info[0] if info is not None else None
 
     def deployment_travel_seconds(self, image) -> int | None:
         """读取出征页右侧当前选中部队到目标的行军耗时（秒），如「耗时 00:04:21」→ 261。"""

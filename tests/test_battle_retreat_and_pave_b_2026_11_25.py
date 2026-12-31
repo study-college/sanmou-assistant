@@ -336,7 +336,7 @@ def test_tile_truce_detection_and_pave_clear_logging(tmp_path):
     assert (1350, 350) not in game.d.taps  # 未点攻占
     game.j.close()
 
-    # 3) Worker.process_pave 写清晰免战日志并按剩余时间设置下次重试，不留 pending
+    # 3) Worker.process_pave 遇到免战地块直接跳过推进下一段，不傻等、不留 pending
     profile = Profile(account="测试", main_city=Point("主城", 790, 563))
     profile.pave_routes = [PaveRoute(name="铺路 2", team="main:3", points=[[951, 713]], enabled=True)]
     profile.teams[2].role, profile.teams[2].route = "pave", "铺路 2"
@@ -345,7 +345,7 @@ def test_tile_truce_detection_and_pave_clear_logging(tmp_path):
     sdir.mkdir()
     worker = Worker(profile, sdir, command="run", dry_run=False)
     worker.journal = Journal(tmp_path / "w.sqlite", worker._scope())
-    worker.present_slots = {1, 2, 3, 4, 5}
+    worker.active_slots = {1, 2, 3, 4, 5}
     logs = []
     at_tile = Observation("main:3", state="outside", location=(948, 712),
                           strength=30000, maximum=33000, wounded=False,
@@ -367,7 +367,8 @@ def test_tile_truce_detection_and_pave_clear_logging(tmp_path):
             logs.append((level, message))
 
     worker.process_pave(FakeTruceGame())
-    assert any(lvl == "WARN" and "免战期" in msg and "00:07:18" in msg for lvl, msg in logs)
+    assert any("免战期" in msg and "00:07:18" in msg and "直接跳过" in msg for _lvl, msg in logs)
     assert not worker.journal.pending("main:3")
-    assert worker.retry_at["pave:铺路 2"] > 0
+    assert worker.journal.pave_progress("铺路 2")["status"] == "done"
+    assert "pave:铺路 2" not in worker.retry_at
     worker.journal.close()

@@ -91,6 +91,14 @@ class TileTruce(GameError):
         self.coord = coord
 
 
+class StaminaInsufficient(GameError):
+    """出征页确认当前部队体力低于本次动作实际消耗（或触发武将体力不足提示已取消）。"""
+    def __init__(self, message, current: int | None = None, required: int | None = None):
+        super().__init__(message)
+        self.current = current
+        self.required = required
+
+
 
 
 class LineRefillUnavailable(GameError):
@@ -408,9 +416,15 @@ class Game:
         if box:
             state = self.v.checked(image, *box)
             if state is False:
-                self.d.tap(*box, .3)
+                self.d.tap(*box, .55)
                 image = self.capture()
                 state = self.v.checked(image, *box)
+                if not state:
+                    ctrl = getattr(self.d, "control", None)
+                    if ctrl is not None:
+                        ctrl.sleep(.25)
+                        image = self.capture()
+                        state = self.v.checked(image, *box)
             if state:
                 self.log("强敌预警：已勾选“该等级今日不再提示”")
             else:
@@ -513,6 +527,12 @@ class Game:
                 self.d.tap(*box, .35)
                 image = self.capture()
                 state = _vcall(self.v, "checked", None, image, *box)
+                if not state:
+                    ctrl = getattr(self.d, "control", None)
+                    if ctrl is not None:
+                        ctrl.sleep(.25)
+                        image = self.capture()
+                        state = _vcall(self.v, "checked", None, image, *box)
             if state:
                 self.log(f"{description}：已勾选“{label.text}”", "INFO")
             else:
@@ -790,20 +810,34 @@ class Game:
                 state, _scores = self.v.hide_mode(image)
             if state is None:
                 return None
-            # 面板只能在隐藏关闭（小眼睛可见）时长按打开；隐藏开着时先关掉。
+            # 游戏原生交互：未隐藏（open）时轻点一下小眼睛即开启隐藏并同时弹出 7 项设置面板；
+            # 若原本已开着隐藏（hidden），先轻点一下关掉变为 open，再轻点一下即可弹出面板。
             if state == "hidden":
                 self.d.tap(*self.HIDE_EYE, .6)
-                self.d.control.sleep(.8)
+                self.d.control.sleep(.7)
                 image = self.capture()
                 state, _scores = self.v.hide_mode(image)
                 if state != "open":
                     self.log("为配置隐藏选项而关闭隐藏时未确认小眼睛状态，本轮不切换", "WARN")
                     self._restore_hide_on()
                     return state
-            self.log("配置游戏隐藏显示：长按小眼睛展开全部选项", "INFO")
-            self.d.long_press(*self.HIDE_EYE, seconds=1.5)
+            self.log("配置游戏隐藏显示：点击小眼睛展开全部选项", "INFO")
+            self.d.tap(*self.HIDE_EYE, .6)
             self.d.control.sleep(.6)
             image = self.capture()
+            if not self.v.hide_panel_visible(image):
+                # 偶发首下刚切回沙盘未展开：看一眼当前状态，若是 hidden 先点回 open 再点一次，若仍 open 直接补点一次。
+                cur_state, _ = self.v.hide_mode(image)
+                if cur_state == "hidden":
+                    self.d.tap(*self.HIDE_EYE, .5)
+                    self.d.control.sleep(.5)
+                    self.d.tap(*self.HIDE_EYE, .6)
+                    self.d.control.sleep(.6)
+                    image = self.capture()
+                elif cur_state == "open":
+                    self.d.tap(*self.HIDE_EYE, .6)
+                    self.d.control.sleep(.6)
+                    image = self.capture()
             self.save_image(image, "hide-panel", True)
             checked = total = 0
             if self.v.hide_panel_visible(image):
@@ -2497,6 +2531,37 @@ class Game:
         "march", "fighting", "queued_battle", "busy", "transfer", "siege_transfer", "guard",
     )
 
+    def _exit_deployment_to_sandbox(self, image):
+        """从出征页安全退回沙盘，保持当前镜头不动。
+
+        2026-12-11 实机：出征页关闭控件在右侧金色叉号（无左上返回箭头）；
+        发系统返回键不仅关不掉出征页，还会弹「再按一次将会退出」遮住底栏「武将」，
+        导致切回沙盘后误判 unknown 耗时 6~12 秒。这里直接点右侧叉号退出，绝不按返回键。
+        """
+        close_pt = _vcall(self.v, "navigation_close_point", None, image, "deployment")
+        if close_pt is not None:
+            self.d.tap(close_pt[0], close_pt[1], .6)
+        else:
+            self.ensure_sandbox(refresh_grain=False)
+            return
+        after = self.capture()
+        if _vcall(self.v, "page", "unknown", after, False) != "sandbox":
+            self.ensure_sandbox(refresh_grain=False)
+
+    def _check_deployment_stamina_cost(self, image, policy: TeamPolicy, label: str = "出征"):
+        """核对出征页当前选中队伍的实时体力是否够付本次动作消耗；0 消耗（如空地铺路）直接放行。"""
+        info = _vcall(self.v, "deployment_stamina_info", None, image)
+        if not (isinstance(info, tuple) and len(info) == 2):
+            return
+        current, required = info
+        if current is not None and required is not None and required > 0 and current < required:
+            self.save_image(image, "deployment-stamina-insufficient", True)
+            self._exit_deployment_to_sandbox(image)
+            raise StaminaInsufficient(
+                f"{policy.display} 当前体力 {current}，不足本次{label}所需 {required}",
+                current=current, required=required,
+            )
+
     def _marker_accepted(self, before_state: str | None, marker_hit) -> bool:
         """统一核对出征提交后的角标受理证据：必须变为明确的正向行动/执行角标，拒绝假确认。"""
         if not isinstance(marker_hit, dict):
@@ -2595,6 +2660,14 @@ class Game:
         # 调用方不再用布尔值替它猜镜头在哪（2026-11-18 实机根因）。
         image = self.reopen_target(point)
         chosen_action, action_key, tap_point = self.pick_action(image, point, kind)
+        # 仅当本次要执行「攻占」时核对免战倒计时；纯行军/驻守/调动不受免战限制。
+        if action_key == "occupy":
+            truce = _vcall(self.v, "tile_truce", None, image)
+            if truce is not None:
+                rem = truce.get("text") or f"{truce.get('seconds', 0)} 秒"
+                self.save_image(image, "dispatch-tile-truce", True)
+                raise TileTruce(f"目标地块 {point_label(point)} 当前处于免战期（剩余 {rem}），暂不可攻占",
+                                seconds=truce.get("seconds", 0), remaining=rem, coord=(point.x, point.y))
         icon_key = "transfer" if kind in ("transfer", "pave_transfer") else self.ICON_FOR_ACTION.get(action_key)
         image = self._tap_action_to_deployment(
             tap_point, action_key=icon_key, action_label=chosen_action, preflight_name="dispatch-preflight",
@@ -2616,6 +2689,7 @@ class Game:
             image, policy, action_key=action_key, target_label=point.name,
             save_tag="dispatch-card-unselectable",
         )
+        self._check_deployment_stamina_cost(image, policy, label=chosen_action)
         if kind == "transfer":
             checkbox = _vcall(self.v, "labeled_checkbox", None, image, ["自动征兵", "自动证兵"], (1230, 780, 1570, 920))
             checked = _vcall(self.v, "checked", None, image, *checkbox) if checkbox else None
@@ -2659,6 +2733,7 @@ class Game:
         late = None
         # 用户 2026-11-13：拉线每轮只点一次「出征」，没确认就交给下一轮重读，不在同一页连点。
         attempt_limit = 1 if kind == "line" else DISPATCH_ATTEMPTS
+        self._stamina_insufficient_hit = False
         try:
             self.emit("team_action", {"team":policy.key,"state":"confirming","reason":f"正在下发{chosen_action}并核对状态变化"})
             # 闭环：发出指令后必须看到角标状态变化（停留/空闲 -> 行军/驻守/调动/战斗…）。
@@ -2671,6 +2746,10 @@ class Game:
                 self.d.tap(submit_x, submit_y, 1.6)
                 after = self.capture_clear("dispatch-result" if attempts == 1 else f"dispatch-result-{attempts}", True)
                 after = self._settle_dispatch_prompts(after, policy, point.name)
+                if self._stamina_insufficient_hit:
+                    self.j.finish(ident, "rejected", "武将体力不足，已取消出征")
+                    self._exit_deployment_to_sandbox(after)
+                    raise StaminaInsufficient(f"{policy.display} 部队中武将体力不足，已取消本次{chosen_action}")
                 marker_after = self.marker_for(after, policy)
                 changed = bool(obs.marker_state and self._marker_accepted(obs.marker_state, marker_after))
                 if changed:
@@ -2969,6 +3048,9 @@ class Game:
         image, card_x, tap_card_x = self._select_deployment_card(
             image, policy, action_key="occupy", target_label=name, save_tag="pave-card-unselectable",
         )
+        # 核对出征页实际体力消耗：0 消耗（空地/低级自动铺路）直接放行；
+        # 高级资源地（毛地）若当前体力不足本次消耗（如夜战 19/-20），0 点击直接退出按差额等回体。
+        self._check_deployment_stamina_cost(image, policy, label="攻占")
         # 自动回城一旦勾选，占领结束就会回城，无法继续下一段。
         checkbox = self.v.labeled_checkbox(image, ["自动回城"], (1230, 780, 1570, 900))
         if checkbox is None:
@@ -3008,6 +3090,7 @@ class Game:
         tapped = False
         reason = ""
         accepted = False
+        self._stamina_insufficient_hit = False
         try:
             for attempt in range(DISPATCH_ATTEMPTS):
                 if attempt:
@@ -3016,6 +3099,9 @@ class Game:
                 self.d.tap(submit_x, submit_y, 1.8)
                 after = self.capture_clear(f"pave-result-{attempt+1}", True)
                 after = self._settle_dispatch_prompts(after, policy, name)
+                if self._stamina_insufficient_hit:
+                    self._exit_deployment_to_sandbox(after)
+                    raise StaminaInsufficient(f"{policy.display} 部队中武将体力不足，已取消本次攻占")
                 after_marker = self.marker_for(after, policy)
                 if before_state and self._marker_accepted(before_state, after_marker):
                     accepted = True
@@ -3033,8 +3119,8 @@ class Game:
                     break
                 self.emit("status", f"{policy.display} · 铺路提交未生效，自动重新提交（第 {attempt+2} 次）")
         except Exception as exc:
-            if isinstance(exc, (Stopped, TransportUnavailable)):
-                raise  # 保留 prepared + dispatching，由下次运行读现场恢复。
+            if isinstance(exc, (Stopped, TransportUnavailable, StaminaInsufficient)):
+                raise
             if isinstance(exc, GameError) and not tapped:
                 raise
             raise PaveUnknown(f"提交后读取结果失败：{exc}") from exc
@@ -3344,11 +3430,14 @@ class Game:
         title = self.v.joined(image,(0,0,450,180))+self.v.joined(image,(750,0,1190,180))
         if not verified_rally or not any(s in title for s in ("讨贼","讨伐")):
             raise GameError("加入页任务不是已核对的讨贼，不派兵")
-        x = self.card_center(policy.slot)
-        self.d.tap(x, self.CARD_Y, .2)
-        image = self.capture()
-        if self.v.deployment_status(image, policy.slot, x) not in ("home", "unknown", None):
-            raise GameError("讨贼出征卡片正在执行其他任务，本次跳过")
+        image, x, tap_card_x = self._select_deployment_card(
+            image, policy, action_key="bandits", target_label=rally["text"],
+            save_tag="bandit-card-unselectable",
+        )
+        blocked = self.dispatch_card_block(image, policy, allow=("recruiting",))
+        if blocked:
+            raise GameError(f"讨贼出征卡片显示{blocked}，本次跳过")
+        self._check_deployment_stamina_cost(image, policy, label="讨贼")
         route = self.v.joined(image,(750,108,1250,174))
         if any(s in route for s in ("阻挡","无法","超时")):
             raise GameError("讨贼路线当前不可用")
@@ -3356,14 +3445,17 @@ class Game:
         if not submit:
             raise GameError("讨贼出征按钮未识别")
         # 详情倒计时在导航/OCR期间持续减少，不能在最后提交时仍沿用旧秒数。
-        travel = clock_seconds(self.v.joined(image, (1700, 835, 1900, 900)))
+        travel = _vcall(self.v, "deployment_travel_seconds", None, image)
+        if travel is None:
+            travel = clock_seconds(self.v.joined(image, (1700, 835, 1900, 900)))
         if travel is None or deadline-time.time() <= travel+10:
             raise GameError("剩余集结时间不足以行军抵达或行军耗时未核对，不提交")
         ident = self.j.prepare(policy.key,"bandits",rally["text"])
+        self._stamina_insufficient_hit = False
         try:
             self.emit("team_action",{"team":policy.key,"state":"confirming","reason":"正在核对讨贼出发结果"})
             result_state = "confirmed"
-            self.d.tap(x, self.CARD_Y, .08)
+            self.d.tap(tap_card_x, self.CARD_Y, .08)
             self.d.tap(submit.x,submit.y,.5)
             # 成功/失败提示是短暂浮层：先抢一帧提示，再等流程关闭后取稳定页。
             toast = self.capture("bandit-join-toast",True)
@@ -3372,6 +3464,10 @@ class Game:
             page = self.v.page(after)
             if page in DISPATCH_PROMPT_PAGES:
                 after = self._settle_dispatch_prompts(after, policy, rally["text"])
+                if self._stamina_insufficient_hit:
+                    self.j.finish(ident, "rejected", "武将体力不足，已取消讨贼出征")
+                    self._exit_deployment_to_sandbox(after)
+                    raise StaminaInsufficient(f"{policy.display} 部队中武将体力不足，已取消讨贼出征")
                 page = self.v.page(after)
             elif page != "bandit_assist_confirm" and self.v.page(toast) == "bandit_assist_confirm":
                 # 协助确认框可能先出现在提示帧。
@@ -3402,12 +3498,10 @@ class Game:
                 if state in ("marching","guarding","outside"):
                     result_state = state
             elif page == "sandbox":
-                y = self.slot_y(policy.slot)
-                hsv = cv2.cvtColor(after[y+3:y+42,1840:1900],cv2.COLOR_BGR2HSV)
-                blue = cv2.inRange(hsv,(90,70,110),(125,255,255))
-                acknowledged = acknowledged or cv2.countNonZero(blue) > 90
-                if cv2.countNonZero(blue) > 90:
-                    result_state = "marching"
+                marker_after = self.marker_for(after, policy)
+                if self._marker_accepted(obs.marker_state, marker_after):
+                    acknowledged = True
+                    result_state = LEGACY_STATE.get(marker_after["state"], "marching")
             if not acknowledged and page != "deployment":
                 # 奖励次数在集结出发时才扣减，只能作为已消耗的正向证据。
                 # 当前列表明确“已参加”才确认；仍可加入则本次未注册。目标消失可能同时
@@ -3643,14 +3737,25 @@ class Game:
         # 实机收益弹窗以麦穗图标表示粮食，没有“粮食”文字。前后都核对农田及明确收益。
         if "农田" not in text or income is None or income <= 0 or not button:
             raise GameError("未确认屯田收益是粮食")
+        cancel = next((t for t in spans if t.text.replace(" ", "") == "取消"), None)
         if not commit:
             self.emit("daily", {"task": "farming", "result": "试运行：可屯粮，不提交"})
-            self.d.back()
+            if cancel is not None:
+                self.d.tap(cancel.x, cancel.y, .5)
+            else:
+                close_pt = _vcall(self.v, "close_x_point", None, image)
+                if close_pt is not None:
+                    self.d.tap(close_pt[0], close_pt[1], .5)
             self.ensure_sandbox()
             return
         if cycle != cycle_key("farming"):
             self.emit("daily", {"task":"farming","result":"屯田预检期间次数周期刷新，取消本次提交，下轮重新核对"})
-            self.d.back()
+            if cancel is not None:
+                self.d.tap(cancel.x, cancel.y, .5)
+            else:
+                close_pt = _vcall(self.v, "close_x_point", None, image)
+                if close_pt is not None:
+                    self.d.tap(close_pt[0], close_pt[1], .5)
             self.ensure_sandbox()
             return
         self.j.prepare_farming(remaining, before, income)

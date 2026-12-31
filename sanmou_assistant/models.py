@@ -129,6 +129,7 @@ class PaveRoute:
     enabled: bool = False
     resume_after_return: bool = False
     replenish: str = "keep"
+    forage_mode: bool = False
     rally_point: Optional[Point] = None
 
 
@@ -306,6 +307,8 @@ class Profile:
                 errors.append(f"铺路路线 {route.name!r} 的启用状态无效")
             if type(route.resume_after_return) is not bool or route.replenish not in ("keep", "auto", "supply"):
                 errors.append(f"铺路路线 {route.name!r} 的恢复或补兵策略无效")
+            if type(route.forage_mode) is not bool:
+                errors.append(f"铺路路线 {route.name!r} 的毛地模式必须是开关")
             # 2026-11-10：取消每条路线 30 个坐标的上限。长路线（几十上百段）按顺序执行即可，
             # 段数只影响推进时间，不构成配置错误；仍要求已分配的路线至少有一个坐标。
             if route.team and not route.points:
@@ -503,6 +506,8 @@ class Profile:
                     raise ValueError("铺路路线格式不正确")
                 if "enabled" in route and type(route["enabled"]) is not bool:
                     raise ValueError("铺路路线启用状态必须是开关")
+                if "forage_mode" in route and type(route["forage_mode"]) is not bool:
+                    raise ValueError("铺路路线毛地模式必须是开关")
                 rp = route.get("rally_point")
                 if rp is not None:
                     if not isinstance(rp, dict):

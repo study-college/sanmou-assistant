@@ -6,7 +6,7 @@ on:
       tag:
         description: Release tag to download and verify
         required: true
-        default: v0.14.0
+        default: v0.14.1
         type: string
 
 permissions:
