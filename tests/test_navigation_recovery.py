@@ -35,7 +35,6 @@ def test_return_invalidates_batch_and_preserves_unconfirmed_order(tmp_path):
         with pytest.raises(NavigationRecovered):
             game.ensure_sandbox()
         assert taps == [(138, 38, .8)]
-        assert not game.account_checked
         assert game.j.pending("main:1")[0][0] == ident
         assert game.grain == 6000000
         assert any(k == "navigation_recovery" and v["result"] == "sandbox" for k, v in events)

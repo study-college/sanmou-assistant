@@ -22,6 +22,9 @@ class Stopped(Exception):
     pass
 
 
+_CLI_VERSION_CACHE: dict[str, str] = {}
+
+
 class TransportUnavailable(RuntimeError):
     """连接短暂失效；上层丢弃当前操作上下文，不能重放输入。"""
 
@@ -211,13 +214,15 @@ class Device:
         self.touchscreen = None
         self.minimize_window = False
         self._raw_screencap = True
+        self.last_capture = None
         self.emit = lambda kind, value: None
 
-    def connect(self, launch: bool = False, minimize: bool = False):
+    def connect(self, launch: bool = False, minimize: bool = False, known_instances: list[dict] | None = None):
         self.control.checkpoint()
         self.minimize_window = minimize
         self.lease = InstanceLease(self.cli, self.index)
-        matches = [i for i in instances(self.cli, self.control) if str(i["index"]) == self.index]
+        source_instances = known_instances if known_instances else instances(self.cli, self.control)
+        matches = [i for i in source_instances if str(i["index"]) == self.index]
         if not matches:
             raise RuntimeError("所选 MuMu 实例不存在，请重新发现实例")
         info = matches[0]
@@ -256,7 +261,8 @@ class Device:
                 run([self.adb, "connect", self.serial], timeout=5, control=self.control)
         if state != "device":
             raise RuntimeError(f"ADB 未就绪：{state}")
-        self.capture()
+        self.last_capture = self.capture()
+        return self.last_capture
 
     def close(self):
         if self.lease:
@@ -394,15 +400,29 @@ class Device:
                    round(x*self.width/1920), round(y*self.height/1080), int(seconds*1000))
         self.control.sleep(.5)
 
+    def is_package_foreground(self, package: str) -> bool:
+        """47ms 检查目标游戏包是否已位于 Android 最顶层前台焦点，避免重复拉起跳板 Activity 并硬睡 4 秒。"""
+        if not package or not re.fullmatch(r"[A-Za-z0-9_.]+", package):
+            return False
+        try:
+            output = self.shell("dumpsys", "window", "displays", timeout=5)
+        except Exception:
+            return False
+        token = f"{package}/"
+        for line in (output or "").splitlines():
+            if ("mCurrentFocus" in line or "mFocusedApp" in line) and token in line:
+                return True
+        return False
+
     def launch_game(self, package: str):
         if not re.fullmatch(r"[A-Za-z0-9_.]+",package):
             raise ValueError("游戏包名格式不正确")
-        output = self.shell("pm", "list", "packages", package)
-        if f"package:{package}" not in output.splitlines():
-            raise RuntimeError("所选实例没有安装该游戏包，请在连接页核对包名")
         resolved = self.shell("cmd","package","resolve-activity","--brief","-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER",package)
-        component = next((line.strip() for line in reversed(resolved.splitlines()) if re.fullmatch(r"[\w.]+/[\w.$]+",line.strip()) and line.strip().startswith(package+"/")),None)
+        component = next((line.strip() for line in reversed((resolved or "").splitlines()) if re.fullmatch(r"[\w.]+/[\w.$]+",line.strip()) and line.strip().startswith(package+"/")),None)
         if not component:
+            output = self.shell("pm", "list", "packages", package)
+            if f"package:{package}" not in (output or "").splitlines():
+                raise RuntimeError("所选实例没有安装该游戏包，请在连接页核对包名")
             raise RuntimeError("未找到游戏启动入口，请核对包名和安装状态")
         self.shell("am","start","-n",component,timeout=30)
         if self.minimize_window:

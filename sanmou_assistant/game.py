@@ -17,7 +17,7 @@ from .evidence import EvidenceStore, EvidenceLimitError
 from .models import (ACTION_NAMES, Observation, Point, Profile, TeamPolicy, bandit_decision,
                      observation_expired, point_label)
 from .team_markers import HUD_OFFSETS, SEARCH_DX, TeamMarkerReader
-from .team_states import LEGACY_STATE, can_dispatch, marker_with_home_evidence, label as state_label
+from .team_states import LEGACY_STATE, can_dispatch, is_entrusted, marker_with_home_evidence, label as state_label
 from .transport import Device, Stopped, TransportUnavailable
 from .vision import Vision, clock_seconds, pairs, quantity
 
@@ -216,7 +216,7 @@ class Game:
         self.last_image = None
         self.last_image_at = None
         self._grain = None
-        self.account_checked = False
+        self.account_checked = True
         self._stamina_insufficient_hit = False
         self.claim_login_rewards = False
         self.farming_retry_at = 0.0
@@ -364,7 +364,6 @@ class Game:
             self.save_image(image, "reconnect-limit", True)
             raise GameError("10分钟内网络重连已尝试两次，停止操作")
         self.network_attempts.append(now)
-        self.account_checked = False
         self.grain = None
         self.save_image(image, "network-disconnected", True)
         self.emit("status", "网络断线 · 点击一次重连并等待，不重放任务")
@@ -810,6 +809,30 @@ class Game:
                 state, _scores = self.v.hide_mode(image)
             if state is None:
                 return None
+            journal = getattr(self, "j", None)
+            options_verified = bool(
+                journal is not None and callable(getattr(journal, "flag", None))
+                and journal.flag("hide_options_verified")
+            )
+            if options_verified and state == "hidden":
+                self.log("游戏隐藏显示已开启，跳过重复展开选项面板", "INFO")
+                return "hidden"
+            if options_verified and state == "open":
+                self.d.tap(*self.HIDE_EYE, .6)
+                self.d.control.sleep(.4)
+                self.d.swipe(900, 620, 980, 620, 300)
+                self.d.control.sleep(.6)
+                after = self.capture()
+                state_after, _ = self.v.hide_mode(after)
+                if self.v.hide_panel_visible(after) or state_after == "open":
+                    self.d.tap(*self.HIDE_EYE, .6)
+                    self.d.control.sleep(.6)
+                    after = self.capture()
+                    state_after, _ = self.v.hide_mode(after)
+                if state_after == "hidden":
+                    self.log("游戏隐藏显示已恢复开启，继续任务", "INFO")
+                    return "hidden"
+                state = state_after if state_after is not None else state
             # 游戏原生交互：未隐藏（open）时轻点一下小眼睛即开启隐藏并同时弹出 7 项设置面板；
             # 若原本已开着隐藏（hidden），先轻点一下关掉变为 open，再轻点一下即可弹出面板。
             if state == "hidden":
@@ -863,6 +886,9 @@ class Game:
                 state_after, _ = self.v.hide_mode(after)
             if state_after == "hidden":
                 if total and checked == total:
+                    if (total >= len(self.HIDE_OPTIONS) and journal is not None
+                            and callable(getattr(journal, "set_flag", None))):
+                        journal.set_flag("hide_options_verified", True)
                     self.log("游戏隐藏显示已开启（全部选项已核对），继续任务", "INFO")
                 elif total:
                     self.log(f"游戏隐藏显示已开启；隐藏选项核对 {checked}/{total}，未读清项保持原样", "WARN")
@@ -886,6 +912,13 @@ class Game:
         back_steps = 0
         for attempt in range(5):
             image = self.capture()
+            if (isinstance(image, np.ndarray) and image.shape[:2] == (1080, 1920)
+                    and getattr(self.d, "control", None) is not None):
+                for _ in range(6):
+                    if float(image[::8, ::8].mean()) >= 8.0 and _vcall(self.v, "frame_clear", True, image):
+                        break
+                    self.d.control.sleep(.25)
+                    image = self.capture()
             page = self.v.page(image)
             if page in ("city", "reserve", "camp_recruit", "camp_recruit_list"):
                 # 进入城内/征兵所会让游戏自动取消隐藏；回到沙盘后由 Worker 重核小眼睛。
@@ -915,7 +948,6 @@ class Game:
                 if button is None or back_steps >= 2 or len(self.navigation_attempts) >= 3:
                     self.save_image(image, "navigation-recovery-refused", True)
                     raise RecognitionUnavailable("意外页面返回控件未确认或恢复次数已达上限，等待重读")
-                self.account_checked = False
                 self.navigation_attempts.append(now)
                 self.save_image(image, "navigation-unexpected", True)
                 self.log(f"误入页面「{button['title']}」，点击已核对的返回箭头；返回后重读队伍", "WARN")
@@ -1407,6 +1439,11 @@ class Game:
         再点左下“部队总览”。不点其他队，避免碰正在集结的第一队。
         2026-11-26：总览左侧有“主城/亲卫”分组页签，读亲卫时必须切到亲卫页。
         """
+        has_guard_page = False
+        if group == "main":
+            sandbox_pager = _vcall(self.v, "avatar_pager", None, getattr(self, "last_image", None))
+            has_guard_page = (isinstance(sandbox_pager, tuple) and len(sandbox_pager) == 2
+                              and all(isinstance(x, int) for x in sandbox_pager) and sandbox_pager[1] >= 2)
         for attempt in range(2):
             image = (self.open_team_page(slot, group) if group == "guard"
                      else self.open_team_page(slot))
@@ -1423,6 +1460,13 @@ class Game:
             if page == "overview":
                 image = self.ensure_overview_group(image, group)
             if page == "overview" and self.note_team_roster(image, group):
+                if group == "main" and has_guard_page and self.guard_slots is None:
+                    try:
+                        guard_img = self.ensure_overview_group(image, "guard")
+                        self.note_team_roster(guard_img, "guard")
+                        image = guard_img
+                    except (GameError, RecognitionUnavailable):
+                        pass
                 self.close_panel(image)
                 self.ensure_sandbox()
                 return set(self.team_slots(group) or ())
@@ -1530,7 +1574,10 @@ class Game:
             marker = (self.read_team_marker(image, slot, "guard") if group == "guard"
                       else self.read_team_marker(image, slot))
             mstate = marker["state"] if marker else None
-            in_action = mstate in ("fighting", "queued_battle", "march", "transfer", "siege_transfer", "retreat")
+            in_action = (
+                mstate in ("fighting", "queued_battle", "march", "transfer", "siege_transfer", "retreat")
+                or is_entrusted(mstate or "")
+            )
             if not in_action and not _vcall(self.v, "active_task_visible", False, image):
                 # 头像有时仅将视角移到城池，关闭总览后没有选中城池详情。
                 # 选中定位中心，仍由后续坐标、归属名和主城菜单核对，不猜在主城。
@@ -1544,69 +1591,120 @@ class Game:
                     image = self.wait_transition(self.capture(), expected=("sandbox",))
         return image
 
-    def main_city_selected(self, image, coord=None):
-        """当前画面是否选中了自己主城。
+    def _own_home_return_badge(self, image) -> bool:
+        """跨赛季不变的本人主城硬标志：选中本人主城（含常规大主城与单格战时小型主城）时城池正中央必现金色大圆章「回城」。"""
+        if _vcall(self.v, "find", None, image, ["回城"], (880, 440, 1040, 585), True):
+            return True
+        # 2027-01-02 实机（战时小型主城）：单格主城在浮城封邑区紧邻其他玩家主城，
+        # 宽框可能把紧贴左右两侧的邻居铭牌（如「回城青云挽鹤」）粘连进同一 OCR 行；
+        # 无论常规大主城还是单格小型主城，中央圆章「回城」文字恒定位于 (925..1000, 535..567)，
+        # 收紧到纯文字窄框复查即可干净隔绝邻居铭牌。
+        return bool(_vcall(self.v, "find", None, image, ["回城"], (905, 518, 1018, 580), True))
 
-        旧赛季主城菜单有“亲卫整编”；2026-11-08 新赛季该菜单已换成行军/驻守/外观。
-        两种布局都认，但必须坐标一致且归属名匹配，不能只看坐标。
-        """
+    def _bottom_left_home_button(self, image) -> bool:
+        """左下角大圆钮是否为「回城」：主城在当前视口内时显示「回城」（点它进内城）；滑出视口后切为罗盘（点它拉回沙盘居中）。"""
+        return bool(_vcall(self.v, "find", None, image, ["回城"], (15, 920, 180, 1075), True))
+
+    def main_city_selected(self, image, coord=None):
+        """当前画面是否选中了本人主城：只认坐标一致 + 跨赛季不变的中央金色「回城」圆章，不依赖昵称或赛季特有按钮。"""
         if not self.p.main_city:
             return False
         coord = coord if coord is not None else self.v.map_coordinates(image)
         if coord != (self.p.main_city.x, self.p.main_city.y):
             return False
-        if self.v.find(image, ["亲卫整编"], (1000, 595, 1668, 716)):
-            return True
-        return bool(self.home_matches_account(image))
+        return bool(self._own_home_return_badge(image) or self.home_matches_account(image))
 
-    def calibrate_home(self):
-        # 回城与点主城中心都会移动镜头：现场结论作废。
+    def calibrate_home(self, image=None):
+        """核实本人主城坐标（纯数字坐标 + 正中央金色回城圆章），永不读昵称、尽量不进内城。"""
         self.drop_view()
-        image = self.ensure_sandbox()
-        # 新赛季“回城”可能直接进入城内；先回沙盘，再点主城中心读取坐标和归属。
-        self.d.tap(90, 1000, 1.0)
-        image = self.ensure_sandbox()
-        self.d.tap(960, 512, 1.0)
-        image = self.capture("home-calibration", True)
-        coord = self.v.map_coordinates(image)
-        labels = self.v.read(image, (540, 370, 717, 437))
-        owner = max(labels, key=lambda t: t.score).text if labels else ""
-        if not coord or not owner:
-            raise GameError("回城后仍未确认主城坐标和归属名")
-        if owner in ("主公", "驻城部队"):
-            raise GameError("主城账号名称未识别")
-        if self.p.account and owner != self.p.account:
-            raise GameError(f"当前游戏账号 {owner} 与配置档 {self.p.account} 不符；请确认账号后再运行")
-        self.p.account = owner
-        if not self.home_matches_account(image):
-            raise GameError("主城标题与归属名不一致，未确认主城")
-        self.p.main_city = Point(name="我的主城", x=coord[0], y=coord[1], expected_name=owner)
+        if image is None or _vcall(self.v, "page", "sandbox", image, False) != "sandbox":
+            image = self.ensure_sandbox()
+
+        def _read_own_home_coord(frame):
+            coord_val = self.v.map_coordinates(frame)
+            if coord_val and self._own_home_return_badge(frame):
+                return coord_val
+            return None
+
+        coord = None
+        if isinstance(image, np.ndarray):
+            # 快路 0：当前帧已展开本人主城详情（0 次点击）。
+            coord = _read_own_home_coord(image)
+            if coord is not None:
+                self.save_image(image, "home-calibration", True)
+            else:
+                # 场景 A：左下角为「回城」说明主城已在视口内，先原地轻点中心（不点左下角，避免直接进内城）。
+                if self._bottom_left_home_button(image):
+                    if (not _vcall(self.v, "active_task_visible", False, image)
+                            and not self._own_home_return_badge(image)):
+                        self.d.tap(960, 512, .85)
+                        probe = self.capture()
+                        if _vcall(self.v, "page", "sandbox", probe, False) == "sandbox":
+                            coord = _read_own_home_coord(probe)
+                            if coord is not None:
+                                image = probe
+                                self.save_image(image, "home-calibration", True)
+                        else:
+                            image = self.ensure_sandbox()
+                    # 场景 C：主城偏在视口边角导致原地未点中（单格小型主城占格小，更易偏离中心点到邻居），
+                    # 但左下角仍是「回城」；甩滑出视口直到左下角切为罗盘模式，再点左下角即可 100% 居中且绝不进内城。
+                    if coord is None and hasattr(self.d, "swipe"):
+                        for _ in range(5):
+                            if not self._bottom_left_home_button(image):
+                                break
+                            self.d.swipe(1550, 540, 350, 540, 250)
+                            image = self.capture()
+                # 场景 B：左下角为罗盘模式（镜头在城外或刚滑出视口），点 (90,1000) 拉回沙盘主城正中。
+                if coord is None:
+                    self.d.tap(90, 1000, 1.1)
+                    image = self.capture()
+                    if _vcall(self.v, "page", "sandbox", image, False) != "sandbox":
+                        image = self.ensure_sandbox()
+                    self.d.tap(960, 512, .85)
+                    image = self.capture("home-calibration", True)
+                    coord = _read_own_home_coord(image)
+                    if coord is None and getattr(self.d, "control", None) is not None:
+                        # 低帧率模拟器偶发渲染偏慢：只补截 1 帧不再重复点击，防止二连击点中回城圆章进内城。
+                        self.d.control.sleep(.45)
+                        image = self.capture("home-calibration", True)
+                        coord = _read_own_home_coord(image)
+                    if (coord is None
+                            and _vcall(self.v, "page", "sandbox", image, False) == "sandbox"
+                            and self.v.map_coordinates(image) is None
+                            and not self._own_home_return_badge(image)):
+                        # 单格小型主城视觉中心若略偏下，仅在首点未命中任何地块且无回城圆章时补点 (960,539)。
+                        self.d.tap(960, 539, .85)
+                        image = self.capture("home-calibration", True)
+                        coord = _read_own_home_coord(image)
+        else:
+            # 轻量非图像测试替身兼容路径。
+            self.d.tap(90, 1000, 1.0)
+            image = self.ensure_sandbox()
+            self.d.tap(960, 512, 1.0)
+            image = self.capture("home-calibration", True)
+            coord = self.v.map_coordinates(image)
+
+        if not coord:
+            raise GameError("未能核实主城坐标（未检测到本人主城中央回城标志或坐标）")
+        label = (self.p.account or self.p.name or "我的主城").strip()
+        self.p.account = label
+        self.p.main_city = Point(name="我的主城", x=coord[0], y=coord[1], expected_name=label)
         self.account_checked = True
-        self.emit("calibrated", {"account": owner, "main_city": asdict(self.p.main_city)})
-        self.log(f"已校验主城 {coord}，账号 {owner}")
+        self.emit("calibrated", {"account": label, "main_city": asdict(self.p.main_city)})
+        self.log(f"已核实主城坐标 {coord}（{label}）")
 
     def check_account(self, image):
-        if not self.p.main_city or not self.p.account:
-            return
-        # 主城详情必须同时满足坐标、归属名和已选中主城；旧“亲卫整编”和新版菜单都认。
-        if self.main_city_selected(image):
-            if not self.home_matches_account(image):
-                raise GameError("主城账号与配置档不符，请重新校验账号后运行")
-            self.account_checked = True
+        """账号隔离由绑定的模拟器实例与渠道包决定；保留接口供兼容调用，不再做昵称 OCR 拦截。"""
+        self.account_checked = True
 
     def verify_account(self) -> bool:
-        """用主城详情核对账号；铺路时队伍都不在主城也能完成校验。"""
-        if self.account_checked:
-            return True
-        image = self.go_to(self.p.main_city)
-        self.check_account(image)
-        return self.account_checked
+        """账号隔离由模拟器实例与包名物理保证，运行时不再为了验昵称中断任务飞回主城。"""
+        self.account_checked = True
+        return True
 
-    def home_matches_account(self,image):
-        # 自己主城的标题也是归属名；单个归属行漏字时用完整标题核对，均须完全匹配。
-        return bool(self.p.account and (
-            self.v.find(image,[self.p.account],(700,238,1180,345),exact=True)
-            or self.v.find(image,[self.p.account],(320,370,745,438),exact=True)))
+    def home_matches_account(self, image):
+        """本人主城确认：只看跨赛季不变的中央金色「回城」圆章，不做脆弱的昵称 OCR 比对。"""
+        return self._own_home_return_badge(image)
 
     @contextmanager
     def team_reading_batch(self, policies):

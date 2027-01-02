@@ -26,6 +26,7 @@ MarkerState = Literal[
     "busy",
     "guard_recruiting",
     "entrust",
+    "managed",
     "unknown",
 ]
 
@@ -60,6 +61,7 @@ STATES: dict[MarkerState, str] = {
     "busy": "忙碌",
     "guard_recruiting": "自然征兵",
     "entrust": "委托",
+    "managed": "托管",
     "unknown": "待识别",
 }
 
@@ -135,6 +137,12 @@ RULES = {
         "委托期间队伍交给他人管理，除非离开委托，我方无法派出和管理。"
         "用户同次明确：不需要考虑离开委托，识别到委托就当作“不管这队”，不派兵、不回城、不补兵。"
     ),
+    "managed": (
+        "【托管】模式：赛季玩法中的部队托管状态。用户 2027-01-02 实机校准确认："
+        "角标为黑色菱形底板上浅蓝色托手与循环箭头，定位选中后底部显示「离开托管」。"
+        "虽然玩法上不同于同盟城池的「委托」，但脚本行为与委托完全一致："
+        "不派兵、不回城、不补兵、不离开托管，无待核对订单时也不开详情复核。"
+    ),
 }
 
 # 与旧 Observation.state 的临时对应，仅用于显示兼容；生产决策接入前需逐条核对。
@@ -159,6 +167,8 @@ LEGACY_STATE: dict[MarkerState, LegacyObsState] = {
     # 旧词表没有“委托”，按行军显示会让总览只剩角标标签；这里仍用 marching 表达
     # “不在我方手上、不能把它当空闲派兵”，实际展示优先用 marker_label=委托。
     "entrust": "marching",
+    # 托管模式与委托同属交由系统/他人接管的免扰状态，展示优先用 marker_label=托管。
+    "managed": "marching",
     "unknown": "unknown",
 }
 
@@ -171,6 +181,7 @@ DISPATCHABLE: tuple[MarkerState, ...] = (
     "idle", "training", "stationary", "transfer_stay", "siege_transfer_stay", "guard_recruiting"
 )
 MOVING: tuple[MarkerState, ...] = ("march", "transfer", "siege_transfer", "retreat")
+ENTRUSTED: tuple[MarkerState, ...] = ("entrust", "managed")
 
 
 def marker_with_home_evidence(marker: dict | None, home: bool) -> dict | None:
@@ -198,11 +209,11 @@ def is_moving(state: MarkerState | str) -> bool:
 
 
 def is_entrusted(state: MarkerState | str) -> bool:
-    """委托给城主的队伍：我方不派兵、不回城、不补兵，也不用开详情复核。
+    """委托给城主或进入托管模式的队伍：我方不派兵、不回城、不补兵，也不用开详情复核。
 
-    用户 2026-11-18：不考虑离开委托，识别到委托就当作“不管这队”。
+    用户 2026-11-18 / 2027-01-02：不考虑离开委托/托管，识别到就当作“不管这队”。
     """
-    return state == "entrust"
+    return state in ENTRUSTED
 
 
 def label(state: MarkerState | str) -> str:

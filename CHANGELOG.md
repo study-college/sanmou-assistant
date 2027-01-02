@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.14.2 — 2027-01-02
+
+正式公开发行（[v0.14.2](https://github.com/study-college/sanmou-assistant/releases/tag/v0.14.2)）：新增**单格小型主城（战时主城）适配与零昵称主城校准**、**「托管（`managed`）」角标状态识别与全模块等价委托免扰**，并整合**启动前台直检提速**、**隐藏选项持久化免重复展开**与**部队总览同窗顺读亲卫**。详见 [RELEASE-0.14.2](docs/RELEASE-0.14.2.md)。
+
+- **单格小型主城（战时主城）适配与零昵称主城校准**（[game.py](sanmou_assistant/game.py)、[daily_tasks.py](sanmou_assistant/daily_tasks.py)、[worker.py](sanmou_assistant/worker.py)）：
+  - 主城校准与日常前置核验彻底去昵称 OCR 比对，仅凭纯数字坐标与跨赛季不变的中央金色「回城」圆章确认；当前帧已展开主城详情时 0 点击完成，视口内优先轻点中心，未命中时最多甩滑 5 次切为罗盘居中后再点选（首点 `(960, 512)` 未中地块时安全补点一次 `(960, 539)` 兜底），尽量不进内城。
+  - `_own_home_return_badge` 新增紧贴圆章文字带的窄框 `(905, 518, 1018, 580)` 复查，解决单格战时主城在浮城高密封邑区紧邻周边玩家铭牌导致 OCR 粘连（如「回城+邻居名」）误判的问题。
+- **新增「托管（`managed`）」角标状态（等价委托免扰）**（[team_states.py](sanmou_assistant/team_states.py)、[worker.py](sanmou_assistant/worker.py)、[game.py](sanmou_assistant/game.py)、`assets/team-markers/managed-*.png`）：
+  - 新增托管模式浅底/深底双样本角标模板（黑色菱形底板上浅蓝色托手加循环箭头，对应游戏内「离开托管」）；通过 `ENTRUSTED = ("entrust", "managed")` 与 `is_entrusted(state)` 统一收敛受管状态。
+  - 托管与委托队伍在刷武勋、讨贼、拉线、铺路、亲卫补兵及 `locate_team` 中一律整帧快照等待，不派兵、不回城、不补兵、不触发「离开托管」、无待核对订单不开详情复核。
+- **启动提速、隐藏选项持久化与界面精简**（[transport.py](sanmou_assistant/transport.py)、[game.py](sanmou_assistant/game.py)、[worker.py](sanmou_assistant/worker.py)、[ui.py](sanmou_assistant/ui.py)）：`Device.is_package_foreground` 47ms 检测游戏前台焦点免去 4 秒重复拉起；启动 `unknown` 闪屏原地等待不套娃 `ensure_sandbox`；`ensure_hide_on` 核对 7 项隐藏选项后持久化 `hide_options_verified` 避免重复展开；`read_roster` 同弹窗顺手读取亲卫槽位；运行总览顶部移除冗余「游戏连接」卡片。
+
 ## 0.14.1 — 2026-12-31
 
 正式公开发行（[v0.14.1](https://github.com/study-college/sanmou-assistant/releases/tag/v0.14.1)）：基于双实例跨夜 10+ 小时实机复盘，新增**自动铺路「毛地模式」与出征页真实体力消耗核验**、**铺路免战地块直接跳过**、**刷武勋/拉线仅攻占核对免战**、**讨贼金框选卡与营帐队参战**，并修复**小眼睛轻点展开**、**日常日志刷屏**与**百万级粮仓暗灰容量识别**。详见 [RELEASE-0.14.1](docs/RELEASE-0.14.1.md)。

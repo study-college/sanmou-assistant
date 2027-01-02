@@ -110,8 +110,8 @@ def test_live_action_confirmation_updates_state_without_waiting_for_next_scan(tm
     window = Window(tmp_path)
     obs = Observation("main:1",state="home",strength=33000,maximum=33000,wounded=False,stamina=100,supply=100,auto_refill=True).__dict__
     window.handle_event("connection", {"instance":"0","serial":"test","resolution":"1920×1080"})
-    assert window.metrics["游戏连接"].text() == "已连接 1 台"
-    assert "编号 0" in window.metrics["游戏连接"].toolTip()
+    assert "游戏连接" not in window.metrics
+    assert window.connection_info["instance"] == "0"
     window.handle_event("observation",obs)
     window.handle_event("decision",{"team":"main:1","reason":"已达到出击条件"})
     window.handle_event("team_action",{"team":"main:1","state":"confirming","reason":"正在核对攻城出发结果"})

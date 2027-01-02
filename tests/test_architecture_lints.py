@@ -243,7 +243,7 @@ def test_team_states_and_marker_manifest_integrity():
     assert set(DISPATCHABLE) <= marker_literals
     assert set(MOVING) <= marker_literals
     assert set(DISPATCHABLE) & set(MOVING) == set(), "可派状态与移动中状态严禁重叠"
-    assert "unknown" not in DISPATCHABLE and "entrust" not in DISPATCHABLE
+    assert "unknown" not in DISPATCHABLE and "entrust" not in DISPATCHABLE and "managed" not in DISPATCHABLE
 
     markers_dir = PKG_DIR / "assets" / "team-markers"
     manifest = json.loads((markers_dir / "manifest.json").read_text("utf-8"))

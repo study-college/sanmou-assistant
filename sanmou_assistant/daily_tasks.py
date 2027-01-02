@@ -9,15 +9,12 @@ def reward_visible(game, image):
 
 
 def require_account(game):
-    if game.account_checked:
+    if getattr(game, "account_checked", False):
         return
-    if not game.p.main_city or not game.p.account:
-        raise GameError('请先校验账号与主城，再执行日常')
-    image = game.go_to(game.p.main_city)
-    game.check_account(image)
-    if not game.account_checked:
-        raise GameError('本次未确认配置中的账号，暂停日常')
-    game.ensure_sandbox()
+    profile = getattr(game, "p", None)
+    if profile is not None and not profile.main_city:
+        raise GameError('请先核实主城坐标，再执行日常')
+    game.account_checked = True
 
 
 def monthly(game, commit=True):

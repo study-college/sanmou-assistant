@@ -245,6 +245,20 @@
       "captured_at": "2026-11-30T11:09:27+08:00"
     },
     {
+      "state": "managed",
+      "file": "managed-1.png",
+      "source": "artifacts/team-marker-calibration/2027-01-02-managed",
+      "slot": 2,
+      "captured_at": "2027-01-02T20:37:25+08:00"
+    },
+    {
+      "state": "managed",
+      "file": "managed-2.png",
+      "source": "artifacts/team-marker-calibration/2027-01-02-managed",
+      "slot": 3,
+      "captured_at": "2027-01-02T20:37:25+08:00"
+    },
+    {
       "state": "march",
       "file": "march-1.png",
       "source": "artifacts/team-marker-calibration/frame-01",

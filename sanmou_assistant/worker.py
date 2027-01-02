@@ -23,8 +23,8 @@ from .models import (Decision, Observation, Point, Profile, decide,
                      line_decision, line_target, line_target_candidates, observation_expired,
                      pave_route_teams, point_label)
 from .target_ops import format_targets_brief, merge_live_target_fields, summarize_targets
-from .team_states import LEGACY_STATE, can_dispatch, is_in_battle, is_moving
-from .transport import Control, Device, Stopped, TransportUnavailable, discover_cli, instances
+from .team_states import LEGACY_STATE, can_dispatch, is_entrusted, is_in_battle, is_moving
+from .transport import Control, Device, Stopped, TransportUnavailable, _CLI_VERSION_CACHE, discover_cli, instances
 from .vision import Vision
 
 
@@ -307,20 +307,21 @@ class Worker(QThread):
         return (f"{self.profile.package}|{self.profile.account}|"
                 f"{city.x if city else '?'}|{city.y if city else '?'}")
 
-    def ensure_home(self, game):
-        """每次任务启动核实一次主城坐标。
-
-        用户 2026-11-08：主城位置以后会变，不能固定沿用上次坐标。启动后先回城、
-        出城（若回城进入城内）、点主城中心，读坐标和归属名；位置变了就更新并保存。
-        只做一次，不是每轮巡检；读不到就重试，仍读不到才停止，绝不拿旧坐标继续派兵。
-        """
+    def ensure_home(self, game, image=None):
+        """每次任务启动核实一次主城坐标（仅认中央金色回城圆章与纯数字坐标，不做昵称校验）。"""
         if self.home_checked:
             return self.profile.main_city
         last_error = ""
         for attempt in range(3):
             self.control.checkpoint()
             try:
-                game.calibrate_home()
+                if attempt == 0 and image is not None:
+                    try:
+                        game.calibrate_home(image)
+                    except TypeError:
+                        game.calibrate_home()
+                else:
+                    game.calibrate_home()
             except NetworkRecovered:
                 raise
             except (GameError, RecognitionUnavailable) as exc:
@@ -379,38 +380,43 @@ class Worker(QThread):
             self.control.sleep(1)
         if self.active_slots is None:
             raise GameError(f"未能从游戏部队列表确认本次队伍：{last_error or '未读到行'}")
-        # 亲卫页：先看当前页码是不是两页。没有第 2 页就是“本赛季没有亲卫”，
-        # 这是正常结果；只有确实存在第 2 页时才去切页读取。
-        self.guard_slots = set()
-        image = getattr(game, "last_image", None)
-        if image is None and callable(getattr(game, "capture", None)):
-            image = game.capture()
-        vision = getattr(game, "v", None)
-        pager_fn = getattr(vision, "avatar_pager", None)
-        pager = pager_fn(image) if callable(pager_fn) and image is not None else None
-        if not (isinstance(pager, tuple) and len(pager) == 2
-                and all(isinstance(value, int) for value in pager)):
-            pager = None
-        if pager is not None and pager[1] >= 2:
-            guard_error = ""
-            for attempt in range(2):
-                self.control.checkpoint()
-                try:
-                    game.read_roster(1, "guard")
-                except (TeamAbsent, RecognitionUnavailable, GameError) as exc:
-                    guard_error = str(exc)
-                    game.ensure_sandbox()
-                    self.control.sleep(1)
-                    continue
-                if game.guard_slots is not None:
-                    self.guard_slots = set(game.guard_slots)
-                    break
-            game.restore_main_page()
-            if not self.guard_slots and guard_error:
-                # 不因为亲卫读不清而停止主队；本轮跳过亲卫，日志留证（成功日志已由 note_team_roster 输出）。
-                game.log(f"亲卫页存在但未读到有效行（{guard_error}）；本次跳过亲卫，主队照常", "WARN")
+        # 若主队 read_roster 已在同一个「部队总览」弹窗内顺手读出亲卫槽位，直接复用，免去切页与重开。
+        pre_guard = getattr(game, "guard_slots", None)
+        if pre_guard is not None:
+            self.guard_slots = set(pre_guard)
         else:
-            game.log("右侧头像列只有一页，本次没有亲卫队", "INFO")
+            # 亲卫页：先看当前页码是不是两页。没有第 2 页就是“本赛季没有亲卫”，
+            # 这是正常结果；只有确实存在第 2 页时才去切页读取。
+            self.guard_slots = set()
+            image = getattr(game, "last_image", None)
+            if image is None and callable(getattr(game, "capture", None)):
+                image = game.capture()
+            vision = getattr(game, "v", None)
+            pager_fn = getattr(vision, "avatar_pager", None)
+            pager = pager_fn(image) if callable(pager_fn) and image is not None else None
+            if not (isinstance(pager, tuple) and len(pager) == 2
+                    and all(isinstance(value, int) for value in pager)):
+                pager = None
+            if pager is not None and pager[1] >= 2:
+                guard_error = ""
+                for attempt in range(2):
+                    self.control.checkpoint()
+                    try:
+                        game.read_roster(1, "guard")
+                    except (TeamAbsent, RecognitionUnavailable, GameError) as exc:
+                        guard_error = str(exc)
+                        game.ensure_sandbox()
+                        self.control.sleep(1)
+                        continue
+                    if game.guard_slots is not None:
+                        self.guard_slots = set(game.guard_slots)
+                        break
+                game.restore_main_page()
+                if not self.guard_slots and guard_error:
+                    # 不因为亲卫读不清而停止主队；本轮跳过亲卫，日志留证（成功日志已由 note_team_roster 输出）。
+                    game.log(f"亲卫页存在但未读到有效行（{guard_error}）；本次跳过亲卫，主队照常", "WARN")
+            else:
+                game.log("右侧头像列只有一页，本次没有亲卫队", "INFO")
         game.guard_slots = set(self.guard_slots)
         configured = sorted((t.group, t.slot) for t in self.profile.teams
                             if t.group in ("main", "guard") and t.participating)
@@ -580,18 +586,27 @@ class Worker(QThread):
                 EvidenceStore(self.folder).check_capacity()
             self.publish("status", "连接中")
             cli = discover_cli(self.profile.cli_path)
-            self.publish("instances", {"cli":cli, "instances":instances(cli)})
+            inst_list = instances(cli)
+            self.publish("instances", {"cli":cli, "instances":inst_list})
             if self.command == "discover":
                 self.publish("status", "已发现实例")
                 return
             device = Device(cli, self.profile.instance, self.control)
             device.emit = self.publish
-            device.connect(launch=self.command in ("run", "launch"), minimize=self.profile.minimize_emulator)
-            from .transport import run
             try:
-                emulator_version = run([cli, "version"], timeout=5, control=self.control).strip()
-            except (RuntimeError, OSError):
-                emulator_version = "未读取到版本，请在 MuMu 设置中查看"
+                device.connect(launch=self.command in ("run", "launch"), minimize=self.profile.minimize_emulator,
+                               known_instances=inst_list)
+            except TypeError:
+                device.connect(launch=self.command in ("run", "launch"), minimize=self.profile.minimize_emulator)
+            from .transport import run
+            emulator_version = _CLI_VERSION_CACHE.get(cli)
+            if not emulator_version:
+                try:
+                    emulator_version = run([cli, "version"], timeout=5, control=self.control).strip()
+                    if emulator_version:
+                        _CLI_VERSION_CACHE[cli] = emulator_version
+                except (RuntimeError, OSError):
+                    emulator_version = "未读取到版本，请在 MuMu 设置中查看"
             self.publish("emulator", {"version": emulator_version, "adb": device.adb if hasattr(device, "adb") else ""})
             if self.profile.minimize_emulator:
                 from .transport import minimize_emulator_windows
@@ -599,7 +614,8 @@ class Worker(QThread):
                 if minimized:
                     self.publish("status", f"模拟器窗口已最小化（{minimized} 个）· 截图与操作全部走后台输入")
             self.publish("connection", {"serial":device.serial,"resolution":f"{device.width}×{device.height}","instance":self.profile.instance,"name":getattr(device,"info",{}).get("name","MuMu")})
-            self.publish("preview", device.capture())
+            first_frame = getattr(device, "last_capture", None)
+            self.publish("preview", first_frame if first_frame is not None else device.capture())
             if self.command == "packages":
                 packages = device.shell("pm", "list", "packages", "-3")
                 games = sorted({line.split(":", 1)[1].strip() for line in packages.splitlines()
@@ -626,25 +642,32 @@ class Worker(QThread):
             game.resource_refresh_requested = self.refresh_requested
             self.control.on_pause = lambda: game.passive_refresh(paused=True)
             game.claim_login_rewards = self.command in ("run", "dailies") and not self.dry_run
+            sandbox_frame = None
             if self.command not in ("preview", "discover", "runtime"):
-                self.publish("status", "模拟器已连接 · 正在启动游戏")
-                device.launch_game(self.profile.package)
-                if self.profile.minimize_emulator:
-                    # 启动游戏可能把模拟器窗口带回前台，再压回最小化。
-                    minimize_emulator_windows(getattr(device, "info", {}))
+                fg_fn = getattr(device, "is_package_foreground", None)
+                if callable(fg_fn) and fg_fn(self.profile.package):
+                    self.publish("status", "模拟器已连接 · 游戏已在前台运行")
+                else:
+                    self.publish("status", "模拟器已连接 · 正在启动游戏")
+                    device.launch_game(self.profile.package)
+                    if self.profile.minimize_emulator:
+                        # 启动游戏可能把模拟器窗口带回前台，再压回最小化。
+                        minimize_emulator_windows(getattr(device, "info", {}))
                 self.publish("status", "正在识别游戏登录状态")
                 for _ in range(15):
-                    page = vision.page(game.capture())
+                    frame = game.capture()
+                    page = vision.page(frame)
                     if page == "monthly":
                         # 启动弹窗先关闭，部队/主城核对账号以后再由日常主动领取。
                         game.monthly_popup(False)
                     elif page == "reconnect":
                         game.reconnect_game(game.last_image)
                     elif page == "sandbox":
+                        sandbox_frame = frame
                         break
                     elif page in ("worldmap", "city_buildings", "team", "overview", "deployment", "retreat_destination", "city", "affairs", "war", "rally", "reserve", "drill", "campaign", "activity", "welfare", "visit", "visit_result", "channel_menu", "territory", "monthly_claimed", "dismissible_overlay", "war_summary", "chat", "guide", "alliance", "bandit_assist_confirm", "camp_recruit_list", "camp_recruit", "navigable_page"):
                         try:
-                            game.ensure_sandbox()
+                            sandbox_frame = game.ensure_sandbox()
                         except NetworkRecovered as exc:
                             game.log(str(exc), "WARN")
                             continue
@@ -656,13 +679,16 @@ class Worker(QThread):
                         game.capture("server-maintenance", True)
                         raise GameError("游戏服务器维护，已停止任务；维护结束后手动开始")
                     else:
-                        # 启动阶段：整屏活动/礼包弹层有已校准的右上叉号才关；其余未知页只等待。
-                        try:
-                            game.ensure_sandbox()
-                        except (RecognitionUnavailable, NavigationRecovered) as exc:
-                            game.log(str(exc), "WARN")
+                        # 启动阶段：整屏活动/礼包弹层有已校准的右上叉号才关；其余未知页（冷启动闪屏/加载）只轻量等待，不套娃 ensure_sandbox、不盲滑。
+                        close_x = getattr(vision, "close_x_point", None)
+                        point = close_x(frame) if callable(close_x) else None
+                        if point is not None:
+                            game.save_image(frame, "overlay-close-x", True)
+                            game.log("关闭活动/礼包弹层 · 点击已识别的右上叉号", "INFO")
+                            device.tap(point[0], point[1], .8)
                             continue
-                        break
+                        self.control.sleep(1.5)
+                        continue
                 else:
                     if game.last_image is not None:
                         game.save_image(game.last_image, "startup-not-recognized", True)
@@ -670,16 +696,23 @@ class Worker(QThread):
                 if self.command == "launch":
                     self.publish("status", "游戏已就绪")
                     return
-            for _ in range(3):
-                try:
-                    game.ensure_sandbox()
-                    break
-                except NetworkRecovered:
-                    continue
-            else:
-                raise GameError("游戏网络反复断开，停止操作")
+            if sandbox_frame is None:
+                for _ in range(3):
+                    try:
+                        sandbox_frame = game.ensure_sandbox()
+                        break
+                    except NetworkRecovered:
+                        continue
+                else:
+                    raise GameError("游戏网络反复断开，停止操作")
+            elif (getattr(game, "grain", None) is None and callable(getattr(game, "update_grain", None))
+                  and getattr(sandbox_frame, "shape", None) == (1080, 1920, 3)):
+                game.update_grain(sandbox_frame)
             # 每次任务启动都重新核实主城；位置变了就在这里更新，后面所有定位都用新坐标。
-            self.ensure_home(game)
+            try:
+                self.ensure_home(game, image=sandbox_frame)
+            except TypeError:
+                self.ensure_home(game)
             scope = (f"{self.profile.package}|{self.profile.account}|"
                      f"{self.profile.main_city.x if self.profile.main_city else '?'}|"
                      f"{self.profile.main_city.y if self.profile.main_city else '?'}")
@@ -967,7 +1000,6 @@ class Worker(QThread):
         if len(self.transport_recoveries) >= 3:
             raise RuntimeError("10 分钟内 ADB 输入连接已恢复 3 次仍反复失败，停止操作") from error
         self.transport_recoveries.append(now)
-        game.account_checked = False
         game.grain = None
         self.publish("status", "设备短暂断连 · 正在恢复连接，随后重新读取队伍")
         game.log(f"{error}；仅恢复连接，保留待核对订单", "WARN")
@@ -1083,7 +1115,7 @@ class Worker(QThread):
         if obs is None:
             return True
         marker = getattr(obs, "marker_state", None)
-        if ((marker and (is_moving(marker) or is_in_battle(marker) or marker in ("wounded", "guard", "entrust")))
+        if ((marker and (is_moving(marker) or is_in_battle(marker) or marker in ("wounded", "guard") or is_entrusted(marker)))
                 or obs.wounded or obs.state in ("marching", "returning", "fighting", "guarding")):
             return True
         if obs.strength is None or obs.maximum is None:
@@ -1189,8 +1221,8 @@ class Worker(QThread):
         既不猜“忙碌=征兵/占领/铺路”，也不读征兵剩余时间。
         """
         state = (marker or {}).get("state")
-        # 委托给城主的队伍不归我方管理（用户 2026-11-18）：不为它开详情复核。
-        if not state or state in ("unknown", "entrust") or can_dispatch(state):
+        # 委托/托管中的队伍不归我方管理（用户 2026-11-18 / 2027-01-02）：不为它开详情复核。
+        if not state or state == "unknown" or is_entrusted(state) or can_dispatch(state):
             return False
         now = time.time()
         until = self.wounded_until.get(key)
@@ -2005,6 +2037,22 @@ class Worker(QThread):
                 if mstate not in (None, "unknown"):
                     self.pave_last_marker[policy.key] = mstate
                 if obs is None:
+                    if mstate and is_entrusted(mstate):
+                        lbl = (marker_hit or {}).get("label", "托管/委托")
+                        obs = Observation(
+                            policy.key,
+                            state=LEGACY_STATE.get(mstate, "marching"),
+                            wounded=None,
+                            note="铺路整帧快照",
+                            marker_state=mstate,
+                            marker_label=lbl,
+                            marker_confidence=(marker_hit or {}).get("confidence"),
+                            marker_at=time.time(),
+                        )
+                        self.publish("observation", obs.__dict__)
+                        self.publish("decision", {"team": policy.key, "action": "wait",
+                                                  "reason": f"铺路：角标显示{lbl}，本轮不操作"})
+                        continue
                     if progress["status"] in ("running", "recovering") and mstate in (
                             "march", "transfer", "siege_transfer", "fighting",
                             "queued_battle", "retreat", "wounded"):

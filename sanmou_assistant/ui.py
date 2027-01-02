@@ -850,7 +850,7 @@ class Window(QMainWindow):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.metrics = {}
-        for name, value in (("游戏连接", "未连接"), ("粮食库存", "待识别"), ("账号与主城", "未校验"), ("本次出征", "0"), ("本次武勋", "待读取")):
+        for name, value in (("粮食库存", "待识别"), ("账号与主城", "未校验"), ("本次出征", "0"), ("本次武勋", "待读取")):
             chip = QFrame()
             chip.setObjectName("metric")
             inner = QHBoxLayout(chip)
@@ -2768,8 +2768,7 @@ class Window(QMainWindow):
                 self.instance.addItem(f"原编号 {old}（未发现，请手动选中自己的实例）", old)
             self.instance.setCurrentIndex(max(0,self.instance.findData(old)))
         elif kind == "connection":
-            self.metrics["游戏连接"].setText("已连接 1 台")
-            self.metrics["游戏连接"].setToolTip(f"{value.get('name','MuMu')} · 编号 {value['instance']}\n{value['serial']} · {value['resolution']}")
+            self.connection_info = value
         elif kind == "packages":
             if len(value) == 1:
                 self.package.setText(value[0])
